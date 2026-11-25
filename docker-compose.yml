@@ -1,0 +1,12 @@
+services:
+  chart-lite:
+    build: .
+    container_name: chart-lite
+    ports:
+      - "8080:8000"
+    volumes:
+      - ./data:/data
+    environment:
+      DATA_DIR: /data
+      CACHE_TTL: "21600"
+    restart: unless-stopped

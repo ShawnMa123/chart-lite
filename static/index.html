@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script>
+      try {
+        if (localStorage.getItem("chartlite:theme") === "dark") {
+          document.documentElement.classList.add("theme-dark");
+        }
+      } catch (e) {}
+    </script>
+    <title>ChartLite · 美股 ETF 看盘</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark"></span>
+          <span>ChartLite</span>
+          <span class="tag">MVP</span>
+        </div>
+        <nav id="symbolTabs" class="symbol-tabs" aria-label="标的"></nav>
+        <div class="top-actions">
+          <label class="switch" title="按分红/拆股调整价格">
+            <input id="adjustedToggle" type="checkbox" checked />
+            <span>复权</span>
+          </label>
+          <button id="themeBtn" class="ghost-btn" title="切换浅色/深色">深色</button>
+          <button id="refreshBtn" class="ghost-btn" title="重新抓取数据">刷新</button>
+        </div>
+      </header>
+
+      <section class="quote-row">
+        <div class="quote-id">
+          <span id="quoteSymbol" class="quote-symbol">QQQ</span>
+          <span id="quoteName" class="quote-name">Invesco QQQ Trust</span>
+          <span id="quoteKind" class="pill">ETF</span>
+        </div>
+        <div class="quote-price">
+          <span id="quotePrice" class="price">—</span>
+          <span id="quoteChange" class="change">—</span>
+          <span id="quoteDate" class="asof">—</span>
+        </div>
+      </section>
+
+      <section class="range-stats" aria-label="区间最高最低">
+        <span id="rangeStatsLabel" class="stat-label">区间统计</span>
+        <span class="stat high">区间最高 <b id="rangeHigh">—</b><span id="rangeHighDate" class="stat-date"></span></span>
+        <span class="stat low">区间最低 <b id="rangeLow">—</b><span id="rangeLowDate" class="stat-date"></span></span>
+      </section>
+
+      <section class="toolbar">
+        <div class="group" id="periodGroup" aria-label="周期">
+          <button class="seg active" data-period="1d">日线</button>
+          <button class="seg" data-period="1wk">周线</button>
+        </div>
+        <div class="divider"></div>
+        <div class="group" id="rangeGroup" aria-label="区间">
+          <button class="seg" data-range="6m">6M</button>
+          <button class="seg active" data-range="1y">1Y</button>
+          <button class="seg" data-range="3y">3Y</button>
+          <button class="seg" data-range="5y">5Y</button>
+          <button class="seg" data-range="10y">10Y</button>
+          <button class="seg" data-range="15y">15Y</button>
+          <button class="seg" data-range="20y">20Y</button>
+        </div>
+        <div class="divider"></div>
+        <div class="group" id="indicatorGroup" aria-label="指标">
+          <label class="check"><input type="checkbox" data-indicator="ma" checked /> MA</label>
+          <label class="check"><input type="checkbox" data-indicator="boll" /> BOLL</label>
+          <label class="check"><input type="checkbox" data-indicator="vol" checked /> VOL</label>
+          <label class="check"><input type="checkbox" data-indicator="macd" /> MACD</label>
+          <label class="check"><input type="checkbox" data-indicator="rsi" /> RSI</label>
+        </div>
+        <div class="divider"></div>
+        <div class="group" id="drawGroup" aria-label="划线">
+          <button class="tool" data-draw="segment">趋势线</button>
+          <button class="tool" data-draw="horizontalStraightLine">水平线</button>
+          <button class="tool" data-draw="fibonacciLine">Fib</button>
+          <button class="tool" data-draw="brush">画笔</button>
+          <button class="tool danger" id="clearDraw">清除</button>
+        </div>
+        <div class="hint">右键删除单条划线</div>
+      </section>
+
+      <main id="chart" class="chart"></main>
+
+      <div id="loading" class="loading hidden"><span class="spinner"></span> 加载中</div>
+      <div id="toast" class="toast hidden"></div>
+
+      <footer class="footer">
+        <span>数据：Yahoo Finance 日线（非官方接口，仅供个人研究）</span>
+        <span id="staleNote"></span>
+        <span>不构成投资建议</span>
+      </footer>
+    </div>
+
+    <script src="/static/vendor/klinecharts.min.js"></script>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
