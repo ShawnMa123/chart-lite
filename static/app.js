@@ -24,6 +24,7 @@
 
   const INDICATORS = {
     ma: { name: "MA", calcParams: [50, 100, 150, 200], paneId: "candle_pane" },
+    supertrend: { name: "SUPERTREND", calcParams: [10, 3], paneId: "candle_pane" },
     boll: { name: "BOLL", paneId: "candle_pane" },
     vol: { name: "VOL" },
     macd: { name: "MACD" },
@@ -55,7 +56,7 @@
     interval: "1d",
     adjusted: true,
     range: "1y",
-    indicators: { ma: true, boll: false, vol: true, macd: false, rsi: false },
+    indicators: { ma: true, supertrend: true, boll: false, vol: true, macd: false, rsi: false },
   };
 
   let chart = null;
@@ -614,7 +615,307 @@
     }
   }
 
+  let supertrendRegistered = false;
+
+  function registerSuperTrend() {
+    if (supertrendRegistered || !window.klinecharts || !klinecharts.registerIndicator) return;
+    supertrendRegistered = true;
+
+    const getPalette = () =>
+      state.theme === "dark"
+        ? {
+            up: "#26a69a",
+            down: "#ef5350",
+            upFill: "rgba(38, 166, 154, 0.10)",
+            downFill: "rgba(239, 83, 80, 0.10)",
+            text: "#ffffff",
+          }
+        : {
+            up: "#0f9d76",
+            down: "#e5484d",
+            upFill: "rgba(15, 157, 118, 0.09)",
+            downFill: "rgba(229, 72, 77, 0.09)",
+            text: "#ffffff",
+          };
+
+    const drawRoundedRect = (ctx, x, y, w, h, r) => {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    };
+
+    klinecharts.registerIndicator({
+      name: "SUPERTREND",
+      shortName: "ST",
+      series: "price",
+      calcParams: [10, 3],
+      precision: 2,
+      shouldOhlc: true,
+      figures: [
+        { key: "up", title: "UP: ", type: "line" },
+        { key: "dn", title: "DN: ", type: "line" },
+      ],
+      calc: (dataList, indicator) => {
+        const period = Math.max(1, Math.round(Number(indicator.calcParams[0]) || 10));
+        const factor = Number(indicator.calcParams[1]) || 3;
+        const n = dataList.length;
+        const result = new Array(n);
+
+        let sumTr = 0;
+        let atr = 0;
+        let prevFinalUpper = 0;
+        let prevFinalLower = 0;
+        let prevDir = 0;
+
+        for (let i = 0; i < n; i++) {
+          const bar = dataList[i];
+          const prevClose = i > 0 ? dataList[i - 1].close : bar.close;
+          const tr =
+            i === 0
+              ? bar.high - bar.low
+              : Math.max(
+                  bar.high - bar.low,
+                  Math.abs(bar.high - prevClose),
+                  Math.abs(bar.low - prevClose)
+                );
+
+          if (i < period - 1) {
+            sumTr += tr;
+            result[i] = {};
+            continue;
+          }
+
+          if (i === period - 1) {
+            sumTr += tr;
+            atr = sumTr / period;
+          } else {
+            atr = (atr * (period - 1) + tr) / period;
+          }
+
+          const hl2 = (bar.high + bar.low) / 2;
+          const basicUpper = hl2 + factor * atr;
+          const basicLower = hl2 - factor * atr;
+
+          let finalUpper = basicUpper;
+          let finalLower = basicLower;
+          if (prevDir !== 0) {
+            finalUpper =
+              basicUpper < prevFinalUpper || prevClose > prevFinalUpper
+                ? basicUpper
+                : prevFinalUpper;
+            finalLower =
+              basicLower > prevFinalLower || prevClose < prevFinalLower
+                ? basicLower
+                : prevFinalLower;
+          }
+
+          let dir;
+          if (prevDir === 0) {
+            dir = bar.close >= hl2 ? 1 : -1;
+          } else if (prevDir === 1) {
+            dir = bar.close < finalLower ? -1 : 1;
+          } else {
+            dir = bar.close > finalUpper ? 1 : -1;
+          }
+
+          const st = dir === 1 ? finalLower : finalUpper;
+          const signal = prevDir !== 0 && dir !== prevDir ? (dir === 1 ? "BUY" : "SELL") : null;
+
+          result[i] = {
+            up: dir === 1 ? st : undefined,
+            dn: dir === -1 ? st : undefined,
+            st,
+            hl2,
+            dir,
+            signal,
+          };
+
+          prevFinalUpper = finalUpper;
+          prevFinalLower = finalLower;
+          prevDir = dir;
+        }
+        return result;
+      },
+      createTooltipDataSource: ({ crosshair, indicator }) => {
+        const result = indicator.result || [];
+        let idx = crosshair && typeof crosshair.dataIndex === "number" ? crosshair.dataIndex : -1;
+        if (idx < 0 || idx >= result.length) idx = result.length - 1;
+        const item = result[idx];
+        const paramsText = `(${indicator.calcParams.join(", ")})`;
+        if (!item || typeof item.st !== "number") {
+          return { name: "ST", calcParamsText: paramsText, legends: [] };
+        }
+        const pal = getPalette();
+        const color = item.dir === 1 ? pal.up : pal.down;
+        const dirText = item.dir === 1 ? "多头" : "空头";
+        const legends = [
+          {
+            title: { text: `${dirText} `, color },
+            value: { text: fmtPrice(item.st), color },
+          },
+        ];
+        if (item.signal) {
+          legends.push({
+            title: { text: "信号 ", color },
+            value: { text: item.signal, color },
+          });
+        }
+        return { name: "ST", calcParamsText: paramsText, legends };
+      },
+      draw: ({ ctx, chart: c, indicator, bounding, xAxis, yAxis }) => {
+        const result = indicator.result;
+        if (!result || !result.length) return true;
+        const vr = c.getVisibleRange();
+        if (!vr) return true;
+
+        const from = Math.max(0, vr.from - 1);
+        const to = Math.min(result.length - 1, vr.to + 1);
+        if (from > to) return true;
+
+        const pal = getPalette();
+        const barSpace = (c.getBarSpace() || {}).bar || 6;
+
+        // 1. Collect contiguous same-direction segments in the visible window.
+        const segments = [];
+        let seg = null;
+        for (let i = from; i <= to; i++) {
+          const item = result[i];
+          if (!item || typeof item.st !== "number") {
+            seg = null;
+            continue;
+          }
+          const x = xAxis.convertToPixel(i);
+          const ySt = yAxis.convertToPixel(item.st);
+          const yMid = yAxis.convertToPixel(item.hl2);
+          if (!seg || seg.dir !== item.dir) {
+            seg = { dir: item.dir, pts: [] };
+            segments.push(seg);
+          }
+          seg.pts.push({ x, ySt, yMid, signal: item.signal });
+        }
+
+        // 2. Subtle translucent ribbon fill between hl2 and SuperTrend line.
+        for (const s of segments) {
+          if (s.pts.length < 2) continue;
+          ctx.beginPath();
+          ctx.moveTo(s.pts[0].x, s.pts[0].ySt);
+          for (let i = 1; i < s.pts.length; i++) {
+            ctx.lineTo(s.pts[i].x, s.pts[i].ySt);
+          }
+          for (let i = s.pts.length - 1; i >= 0; i--) {
+            ctx.lineTo(s.pts[i].x, s.pts[i].yMid);
+          }
+          ctx.closePath();
+          ctx.fillStyle = s.dir === 1 ? pal.upFill : pal.downFill;
+          ctx.fill();
+        }
+
+        // 3. Crisp segmented trend line (green up / red down).
+        ctx.lineWidth = barSpace < 2 ? 1.5 : 2;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        for (const s of segments) {
+          if (!s.pts.length) continue;
+          const color = s.dir === 1 ? pal.up : pal.down;
+          ctx.strokeStyle = color;
+          if (s.pts.length === 1) {
+            ctx.beginPath();
+            ctx.arc(s.pts[0].x, s.pts[0].ySt, 2, 0, Math.PI * 2);
+            ctx.fillStyle = color;
+            ctx.fill();
+            continue;
+          }
+          ctx.beginPath();
+          ctx.moveTo(s.pts[0].x, s.pts[0].ySt);
+          for (let i = 1; i < s.pts.length; i++) {
+            ctx.lineTo(s.pts[i].x, s.pts[i].ySt);
+          }
+          ctx.stroke();
+        }
+
+        // 4. BUY / SELL flip signals (adaptive density so zoomed-out charts stay clean).
+        const showBadge = barSpace >= 4;
+        const showMarker = barSpace >= 1.4;
+        if (showMarker) {
+          ctx.font = "600 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+
+          let lastLabelX = -Infinity;
+          for (const s of segments) {
+            for (const p of s.pts) {
+              if (!p.signal) continue;
+              const isBuy = p.signal === "BUY";
+              const color = isBuy ? pal.up : pal.down;
+
+              // Anchor dot on the SuperTrend flip point.
+              ctx.beginPath();
+              ctx.arc(p.x, p.ySt, showBadge ? 3.2 : 2.4, 0, Math.PI * 2);
+              ctx.fillStyle = color;
+              ctx.fill();
+
+              if (!showBadge || Math.abs(p.x - lastLabelX) < 38) continue;
+              lastLabelX = p.x;
+
+              const label = isBuy ? "BUY" : "SELL";
+              const padX = 5;
+              const pillH = 16;
+              const textW = ctx.measureText(label).width;
+              const pillW = Math.ceil(textW + padX * 2);
+              const arrowSize = 4;
+              const gap = 5;
+
+              let pillY = isBuy
+                ? p.ySt + gap + arrowSize
+                : p.ySt - gap - arrowSize - pillH;
+              pillY = Math.max(4, Math.min(bounding.height - pillH - 4, pillY));
+              const pillX = Math.max(
+                2,
+                Math.min(bounding.width - pillW - 2, Math.round(p.x - pillW / 2))
+              );
+
+              // Small directional triangle pointing toward the flip candle.
+              ctx.beginPath();
+              if (isBuy) {
+                ctx.moveTo(p.x, pillY - arrowSize);
+                ctx.lineTo(p.x - arrowSize, pillY + 0.5);
+                ctx.lineTo(p.x + arrowSize, pillY + 0.5);
+              } else {
+                const bottomY = pillY + pillH;
+                ctx.moveTo(p.x, bottomY + arrowSize);
+                ctx.lineTo(p.x - arrowSize, bottomY - 0.5);
+                ctx.lineTo(p.x + arrowSize, bottomY - 0.5);
+              }
+              ctx.closePath();
+              ctx.fillStyle = color;
+              ctx.fill();
+
+              // Rounded BUY / SELL pill.
+              drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 4);
+              ctx.fillStyle = color;
+              ctx.fill();
+
+              ctx.fillStyle = pal.text;
+              ctx.fillText(label, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+            }
+          }
+        }
+
+        return true;
+      },
+    });
+  }
+
   function initChart() {
+    registerSuperTrend();
     chart = klinecharts.init("chart", {
       timezone: "UTC",
       styles: CHART_THEMES[state.theme],
