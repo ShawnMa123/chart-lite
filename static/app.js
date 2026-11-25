@@ -50,11 +50,20 @@
     }
   })();
 
+  const savedLogScale = (() => {
+    try {
+      return localStorage.getItem("chartlite:logScale") === "1";
+    } catch (_) {
+      return false;
+    }
+  })();
+
   const state = {
     theme: savedTheme === "dark" ? "dark" : "light",
     symbol: "QQQ",
     interval: "1d",
     adjusted: true,
+    logScale: savedLogScale,
     range: "1y",
     indicators: { ma: true, supertrend: true, boll: false, vol: true, macd: false, rsi: false },
   };
@@ -615,6 +624,31 @@
     }
   }
 
+  function applyLogScale(enabled, persist = true) {
+    state.logScale = !!enabled;
+    const btn = $("logScaleBtn");
+    if (btn) {
+      btn.classList.toggle("active", state.logScale);
+      btn.setAttribute("aria-pressed", state.logScale ? "true" : "false");
+      btn.title = state.logScale
+        ? "当前：对数坐标（点击切回线性坐标）"
+        : "当前：线性坐标（点击切换对数坐标，适合长周期）";
+    }
+    if (chart) {
+      chart.overrideYAxis({
+        paneId: "candle_pane",
+        name: state.logScale ? "logarithm" : "normal",
+      });
+    }
+    if (persist) {
+      try {
+        localStorage.setItem("chartlite:logScale", state.logScale ? "1" : "0");
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
   let supertrendRegistered = false;
 
   function registerSuperTrend() {
@@ -934,6 +968,7 @@
     window.__state = state;
 
     applyTheme(state.theme, false);
+    applyLogScale(state.logScale, false);
 
     chart.setSymbol({ ticker: state.symbol, pricePrecision: 2, volumePrecision: 0 });
     chart.setPeriod({ span: 1, type: "day" });
@@ -978,6 +1013,12 @@
     $("themeBtn").addEventListener("click", () => {
       applyTheme(state.theme === "dark" ? "light" : "dark");
     });
+    const logScaleBtn = $("logScaleBtn");
+    if (logScaleBtn) {
+      logScaleBtn.addEventListener("click", () => {
+        applyLogScale(!state.logScale);
+      });
+    }
     $("clearDraw").addEventListener("click", () => {
       clearAllOverlays();
       localStorage.removeItem(overlayKey());

@@ -67,6 +67,10 @@
           <button class="seg" data-range="20y">20Y</button>
         </div>
         <div class="divider"></div>
+        <div class="group" aria-label="坐标">
+          <button id="logScaleBtn" class="seg" type="button" aria-pressed="false" title="切换对数坐标 / 线性坐标（适合长周期）">对数</button>
+        </div>
+        <div class="divider"></div>
         <div class="group" id="indicatorGroup" aria-label="指标">
           <label class="check"><input type="checkbox" data-indicator="ma" checked /> MA</label>
           <label class="check" title="超级趋势 SuperTrend (ATR 10, 3.0)"><input type="checkbox" data-indicator="supertrend" checked /> SuperTrend</label>
@@ -99,6 +103,6 @@
     </div>
 
     <script src="/static/vendor/klinecharts.min.js"></script>
-    <script src="/static/app.js?v=2"></script>
+    <script src="/static/app.js?v=3"></script>
   </body>
 </html>
