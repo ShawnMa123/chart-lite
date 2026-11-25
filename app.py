@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -58,6 +59,7 @@ class CacheEntry:
     quote: dict[str, Any] | None
     fetched_at: int
     json_bytes: bytes | None = None
+    gzip_bytes: bytes | None = None
 
 
 _locks: dict[tuple[str, str], asyncio.Lock] = {}
@@ -215,6 +217,7 @@ def _set_mem_entry(symbol: str, interval: str, bars: list[dict[str, Any]], fetch
         wk = _mem_cache.get((symbol, "1wk"))
         if wk is not None:
             wk.json_bytes = None
+            wk.gzip_bytes = None
     return entry
 
 
@@ -239,26 +242,39 @@ def _build_payload_bytes(
     daily_entry: CacheEntry | None,
     stale: bool,
     warning: str | None,
-) -> bytes:
-    if not stale and warning is None and entry.json_bytes is not None:
-        return entry.json_bytes
+    accept_gzip: bool,
+) -> tuple[bytes, bool]:
+    cacheable = not stale and warning is None
+    if cacheable:
+        if accept_gzip and entry.gzip_bytes is not None:
+            return entry.gzip_bytes, True
+        if not accept_gzip and entry.json_bytes is not None:
+            return entry.json_bytes, False
 
-    quote = (daily_entry.quote if daily_entry else None) or entry.quote
-    payload = {
-        "symbol": symbol,
-        "name": SYMBOLS[symbol]["name"],
-        "kind": SYMBOLS[symbol]["kind"],
-        "interval": interval,
-        "bars": entry.bars,
-        "quote": quote,
-        "fetchedAt": entry.fetched_at,
-        "stale": stale,
-        "warning": warning,
-    }
-    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    if not stale and warning is None:
-        entry.json_bytes = raw
-    return raw
+    raw = entry.json_bytes if (cacheable and entry.json_bytes is not None) else None
+    if raw is None:
+        quote = (daily_entry.quote if daily_entry else None) or entry.quote
+        payload = {
+            "symbol": symbol,
+            "name": SYMBOLS[symbol]["name"],
+            "kind": SYMBOLS[symbol]["kind"],
+            "interval": interval,
+            "bars": entry.bars,
+            "quote": quote,
+            "fetchedAt": entry.fetched_at,
+            "stale": stale,
+            "warning": warning,
+        }
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if cacheable:
+            entry.json_bytes = raw
+
+    if accept_gzip:
+        gz = gzip.compress(raw, compresslevel=6)
+        if cacheable:
+            entry.gzip_bytes = gz
+        return gz, True
+    return raw, False
 
 
 async def fetch_yahoo(symbol: str, interval: str) -> list[dict[str, Any]]:
@@ -413,6 +429,7 @@ async def symbols() -> list[dict[str, str]]:
 
 @app.get("/api/bars")
 async def bars(
+    request: Request,
     symbol: str = Query(default="QQQ"),
     interval: str = Query(default="1d"),
     force: bool = Query(default=False),
@@ -450,8 +467,14 @@ async def bars(
 
     # The quote header always reflects the latest daily move, even on a weekly chart.
     daily_entry = entry if interval == "1d" else await get_cached_entry(symbol, "1d")
-    raw_json = _build_payload_bytes(symbol, interval, entry, daily_entry, stale, warning)
-    return Response(content=raw_json, media_type="application/json")
+    accept_gzip = "gzip" in request.headers.get("accept-encoding", "").lower()
+    body, is_gzip = _build_payload_bytes(
+        symbol, interval, entry, daily_entry, stale, warning, accept_gzip
+    )
+    headers = {"Vary": "Accept-Encoding"}
+    if is_gzip:
+        headers["Content-Encoding"] = "gzip"
+    return Response(content=body, media_type="application/json", headers=headers)
 
 
 @app.get("/")
