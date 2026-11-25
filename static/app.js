@@ -65,7 +65,13 @@
   let saveTimer = null;
   let toastTimer = null;
   let suspendSave = false;
+  let forceNextFetch = false;
+  let autoWeekly = false;
   const activeIndicatorIds = new Map();
+  const barsCache = new Map(); // `${symbol}:${interval}` -> { payload, adjBars, rawBars, cachedAt }
+  const CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
+  const STALE_CLIENT_CACHE_TTL_MS = 15 * 1000;
+  const LONG_RANGES = new Set(["10y", "15y", "20y"]);
 
   const $ = (id) => document.getElementById(id);
   const chartEl = $("chart");
@@ -109,8 +115,29 @@
     });
   }
 
-  async function fetchBars(symbol, interval) {
-    const url = `/api/bars?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}`;
+  function getCachedEntry(symbol, interval) {
+    const key = `${symbol}:${interval}`;
+    const entry = barsCache.get(key);
+    if (!entry) return null;
+    const ttl = entry.payload.stale ? STALE_CLIENT_CACHE_TTL_MS : CLIENT_CACHE_TTL_MS;
+    if (Date.now() - entry.cachedAt > ttl) {
+      barsCache.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  function getCachedKLine(entry, adjusted) {
+    if (adjusted) {
+      if (!entry.adjBars) entry.adjBars = toKLine(entry.payload.bars, true);
+      return entry.adjBars;
+    }
+    if (!entry.rawBars) entry.rawBars = toKLine(entry.payload.bars, false);
+    return entry.rawBars;
+  }
+
+  async function fetchBars(symbol, interval, force = false) {
+    const url = `/api/bars?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}${force ? "&force=1" : ""}`;
     const res = await fetch(url, { cache: "no-store" });
     let payload = null;
     try {
@@ -121,7 +148,9 @@
     if (!res.ok) {
       throw new Error((payload && payload.detail) || `请求失败 (${res.status})`);
     }
-    return payload;
+    const entry = { payload, adjBars: null, rawBars: null, cachedAt: Date.now() };
+    barsCache.set(`${symbol}:${interval}`, entry);
+    return entry;
   }
 
   function toKLine(bars, adjusted) {
@@ -271,8 +300,8 @@
     $("rangeLowDate").textContent = "";
   }
 
-  function updateRangeStats(label, bars) {
-    if (!bars || !bars.length) {
+  function updateRangeStats(label, bars, startIdx = 0, endIdx = bars ? bars.length : 0) {
+    if (!bars || startIdx >= endIdx) {
       resetRangeStats();
       return;
     }
@@ -280,7 +309,8 @@
     let low = Infinity;
     let highBar = null;
     let lowBar = null;
-    for (const bar of bars) {
+    for (let i = startIdx; i < endIdx; i++) {
+      const bar = bars[i];
       if (bar.high > high) {
         high = bar.high;
         highBar = bar;
@@ -311,15 +341,20 @@
     const count = Math.min(requested, n);
     const width = (chart.getSize() || {}).width || chartEl.clientWidth || 1000;
     const barSpace = Math.max(0.2, Math.min(50, (width - 70) / Math.max(count, 1)));
+
+    const vr = chart.getVisibleRange();
+    const atRightEdge = vr && vr.to >= n;
     chart.setBarSpace(barSpace);
-    chart.scrollToRealTime(0);
+    if (!atRightEdge) {
+      chart.scrollToRealTime(0);
+    }
 
     let label = RANGE_LABELS[state.range] || "";
     if (requested > n && n > 1) {
       const years = ((data[n - 1].timestamp - data[0].timestamp) / (365.25 * 86400 * 1000)).toFixed(1);
       label = `全部历史（约 ${years} 年）`;
     }
-    updateRangeStats(label, data.slice(-count));
+    updateRangeStats(label, data, n - count, n);
 
     if (notify && requested > n) {
       const first = data[0]?.timestamp;
@@ -361,23 +396,38 @@
         return;
       }
       const seq = ++loadSeq;
+      const force = forceNextFetch;
+      forceNextFetch = false;
+
+      const applyEntry = (entry) => {
+        const kline = getCachedKLine(entry, state.adjusted);
+        callback(kline, false);
+        updateQuote(entry.payload);
+        applyRange();
+        restoreOverlays();
+        if (force && !entry.payload.warning) {
+          showToast("已刷新最新数据", false, 2200);
+        }
+      };
+
+      if (!force) {
+        const cached = getCachedEntry(state.symbol, state.interval);
+        if (cached) {
+          applyEntry(cached);
+          return;
+        }
+      }
+
       hideToast();
       resetRangeStats();
       setLoading(true);
       try {
-        const payload = await fetchBars(state.symbol, state.interval);
+        const entry = await fetchBars(state.symbol, state.interval, force);
         if (seq !== loadSeq) {
           callback([], false);
           return;
         }
-        callback(toKLine(payload.bars, state.adjusted), false);
-        updateQuote(payload);
-        setTimeout(() => {
-          if (seq === loadSeq) {
-            restoreOverlays();
-            applyRange();
-          }
-        }, 80);
+        applyEntry(entry);
       } catch (err) {
         console.error(err);
         showToast(`加载失败：${err.message}`, true, 7000);
@@ -417,8 +467,9 @@
     chart.setSymbol({ ticker: symbol, pricePrecision: 2, volumePrecision: 0 });
   }
 
-  function selectPeriod(interval) {
+  function selectPeriod(interval, { isAuto = false } = {}) {
     if (interval === state.interval) return;
+    if (!isAuto) autoWeekly = false;
     hideToast();
     saveOverlaysNow();
     clearToolUI();
@@ -433,6 +484,8 @@
   function refreshData() {
     saveOverlaysNow();
     clearAllOverlays();
+    barsCache.delete(`${state.symbol}:${state.interval}`);
+    forceNextFetch = true;
     chart.resetData();
   }
 
@@ -586,9 +639,27 @@
     chart.setDataLoader(dataLoader);
     applyIndicators();
 
+    let lastWidth = chartEl.clientWidth;
+    let lastHeight = chartEl.clientHeight;
+    let resizeRaf = 0;
+    let rangeResizeTimer = null;
     new ResizeObserver(() => {
-      chart.resize();
-      applyRange();
+      const w = chartEl.clientWidth;
+      const h = chartEl.clientHeight;
+      if (w === lastWidth && h === lastHeight) return;
+      const widthChanged = w !== lastWidth;
+      lastWidth = w;
+      lastHeight = h;
+      if (!resizeRaf) {
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = 0;
+          chart.resize();
+        });
+      }
+      if (widthChanged) {
+        clearTimeout(rangeResizeTimer);
+        rangeResizeTimer = setTimeout(() => applyRange(), 100);
+      }
     }).observe(chartEl);
   }
 
@@ -624,6 +695,17 @@
         document.querySelectorAll("#rangeGroup .seg").forEach((b) => {
           b.classList.toggle("active", b.dataset.range === state.range);
         });
+        if (LONG_RANGES.has(state.range) && state.interval === "1d") {
+          autoWeekly = true;
+          selectPeriod("1wk", { isAuto: true });
+          showToast("长区间（10Y+）已自动切至周线以保证流畅，可手动切回日线", false, 3200);
+          return;
+        }
+        if (!LONG_RANGES.has(state.range) && state.interval === "1wk" && autoWeekly) {
+          autoWeekly = false;
+          selectPeriod("1d", { isAuto: true });
+          return;
+        }
         applyRange(true);
       });
     });
