@@ -65,6 +65,7 @@
   let saveTimer = null;
   let toastTimer = null;
   let suspendSave = false;
+  const activeIndicatorIds = new Map();
 
   const $ = (id) => document.getElementById(id);
   const chartEl = $("chart");
@@ -329,12 +330,27 @@
     }
   }
 
+  function setIndicatorEnabled(key, enabled) {
+    if (!chart) return;
+    const config = INDICATORS[key];
+    if (!config) return;
+    const existingId = activeIndicatorIds.get(key);
+    if (enabled) {
+      if (existingId) return;
+      // Pass isStack = true so main-pane indicators (e.g. MA + BOLL) stack instead of overwriting each other.
+      const id = chart.createIndicator({ ...config }, true);
+      if (id) activeIndicatorIds.set(key, id);
+    } else {
+      if (!existingId) return;
+      chart.removeIndicator({ id: existingId });
+      activeIndicatorIds.delete(key);
+    }
+  }
+
   function applyIndicators() {
     if (!chart) return;
-    chart.removeIndicator();
-    for (const [key, config] of Object.entries(INDICATORS)) {
-      if (!state.indicators[key]) continue;
-      chart.createIndicator({ ...config });
+    for (const key of Object.keys(INDICATORS)) {
+      setIndicatorEnabled(key, !!state.indicators[key]);
     }
   }
 
@@ -614,8 +630,9 @@
 
     document.querySelectorAll("[data-indicator]").forEach((input) => {
       input.addEventListener("change", () => {
-        state.indicators[input.dataset.indicator] = input.checked;
-        applyIndicators();
+        const key = input.dataset.indicator;
+        state.indicators[key] = input.checked;
+        setIndicatorEnabled(key, input.checked);
       });
     });
 
