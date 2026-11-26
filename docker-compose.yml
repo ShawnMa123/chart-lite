@@ -8,5 +8,7 @@ services:
       - ./data:/data
     environment:
       DATA_DIR: /data
-      CACHE_TTL: "21600"
+      REFRESH_TZ: Asia/Hong_Kong
+      REFRESH_HOURS: "6,18"
+      FORCE_REFRESH_COOLDOWN: "300"
     restart: unless-stopped

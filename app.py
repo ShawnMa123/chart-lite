@@ -6,12 +6,16 @@ import hashlib
 import json
 import logging
 import os
+import random
 import sqlite3
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -22,12 +26,37 @@ from fastapi.staticfiles import StaticFiles
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("chart-lite")
 
+
+def _parse_hours(raw: str) -> tuple[int, ...]:
+    hours: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            h = int(part)
+        except ValueError:
+            continue
+        if 0 <= h <= 23:
+            hours.add(h)
+    return tuple(sorted(hours))
+
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("DATA_DIR", BASE_DIR / "data"))
 DB_PATH = DATA_DIR / "chart.db"
-CACHE_TTL = int(os.environ.get("CACHE_TTL", "21600"))  # 6 hours
 CACHE_VERSION = 2  # bump when the fetched history window changes
+
+REFRESH_TZ = os.environ.get("REFRESH_TZ", "Asia/Hong_Kong")
+REFRESH_HOURS = _parse_hours(os.environ.get("REFRESH_HOURS", "6,18"))
+FORCE_REFRESH_COOLDOWN = int(os.environ.get("FORCE_REFRESH_COOLDOWN", "300"))
+FORCE_REFRESH_WINDOW = int(os.environ.get("FORCE_REFRESH_WINDOW", "600"))
+FORCE_REFRESH_MAX_GLOBAL = int(os.environ.get("FORCE_REFRESH_MAX_GLOBAL", "10"))
+YAHOO_MIN_DELAY = float(os.environ.get("YAHOO_MIN_DELAY", "1.5"))
+YAHOO_MAX_DELAY = float(os.environ.get("YAHOO_MAX_DELAY", "2.5"))
+YAHOO_429_COOLDOWN = int(os.environ.get("YAHOO_429_COOLDOWN", "1800"))
+API_RATE_LIMIT_PER_MIN = int(os.environ.get("API_RATE_LIMIT_PER_MIN", "120"))
 
 SYMBOLS: dict[str, dict[str, Any]] = {
     "QQQ": {"name": "Invesco QQQ Trust", "kind": "ETF", "label": "QQQ", "group": "ETF", "precision": 2},
@@ -59,15 +88,29 @@ class CacheEntry:
     bars: list[dict[str, Any]]
     quote: dict[str, Any] | None
     fetched_at: int
+    version: int = CACHE_VERSION
     json_bytes: bytes | None = None
     gzip_bytes: bytes | None = None
 
 
+class YahooRateLimitError(RuntimeError):
+    pass
+
+
 _locks: dict[tuple[str, str], asyncio.Lock] = {}
 _mem_cache: dict[tuple[str, str], CacheEntry] = {}
-_bg_refreshing: set[tuple[str, str]] = set()
-_bg_tasks: set[asyncio.Task[Any]] = set()
+_last_force_at: dict[tuple[str, str], float] = {}
+_global_force_hits: deque[float] = deque()
+_yahoo_blocked_until: float = 0.0
 _client: httpx.AsyncClient | None = None
+
+
+def _get_tz() -> timezone | ZoneInfo:
+    try:
+        return ZoneInfo(REFRESH_TZ)
+    except ZoneInfoNotFoundError:
+        log.warning("Timezone %s not found, falling back to UTC+8", REFRESH_TZ)
+        return timezone(timedelta(hours=8))
 
 
 def db() -> sqlite3.Connection:
@@ -155,8 +198,9 @@ def _load_db_entry(symbol: str, interval: str) -> CacheEntry | None:
         }
         for r in rows
     ]
-    ts = int(meta_row["fetched_at"]) if (meta_row and int(meta_row["version"]) == CACHE_VERSION) else 0
-    return CacheEntry(bars=bars, quote=quote_from_rows(bars), fetched_at=ts)
+    version = int(meta_row["version"]) if meta_row else 0
+    ts = int(meta_row["fetched_at"]) if (meta_row and version == CACHE_VERSION) else 0
+    return CacheEntry(bars=bars, quote=quote_from_rows(bars), fetched_at=ts, version=version)
 
 
 def _warm_memory_cache_sync() -> int:
@@ -205,11 +249,43 @@ def _store_bars_sync(symbol: str, interval: str, bars: list[dict[str, Any]], now
         )
 
 
+def _upsert_bars_sync(symbol: str, interval: str, bars: list[dict[str, Any]], now: int) -> None:
+    with db() as conn:
+        conn.executemany(
+            "INSERT INTO bars (symbol, interval, ts, open, high, low, close, volume, adjclose) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(symbol, interval, ts) DO UPDATE SET "
+            "open=excluded.open, high=excluded.high, low=excluded.low, "
+            "close=excluded.close, volume=excluded.volume, adjclose=excluded.adjclose",
+            [
+                (
+                    symbol,
+                    interval,
+                    b["timestamp"],
+                    b["open"],
+                    b["high"],
+                    b["low"],
+                    b["close"],
+                    b["volume"],
+                    b["adjclose"],
+                )
+                for b in bars
+            ],
+        )
+        conn.execute(
+            "INSERT INTO meta (symbol, interval, fetched_at, version) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(symbol, interval) DO UPDATE SET "
+            "fetched_at=excluded.fetched_at, version=excluded.version",
+            (symbol, interval, now, CACHE_VERSION),
+        )
+
+
 def _set_mem_entry(symbol: str, interval: str, bars: list[dict[str, Any]], fetched_ts: int) -> CacheEntry:
     entry = CacheEntry(
         bars=bars,
         quote=quote_from_rows(bars),
         fetched_at=fetched_ts,
+        version=CACHE_VERSION,
         json_bytes=None,
     )
     _mem_cache[(symbol, interval)] = entry
@@ -232,10 +308,6 @@ async def get_cached_entry(symbol: str, interval: str) -> CacheEntry | None:
     return entry
 
 
-def _is_fresh(entry: CacheEntry | None) -> bool:
-    return entry is not None and entry.fetched_at > 0 and (time.time() - entry.fetched_at < CACHE_TTL)
-
-
 def _build_payload_bytes(
     symbol: str,
     interval: str,
@@ -243,9 +315,10 @@ def _build_payload_bytes(
     daily_entry: CacheEntry | None,
     stale: bool,
     warning: str | None,
+    notice: str | None,
     accept_gzip: bool,
 ) -> tuple[bytes, bool]:
-    cacheable = not stale and warning is None
+    cacheable = not stale and warning is None and notice is None
     if cacheable:
         if accept_gzip and entry.gzip_bytes is not None:
             return entry.gzip_bytes, True
@@ -267,6 +340,7 @@ def _build_payload_bytes(
             "fetchedAt": entry.fetched_at,
             "stale": stale,
             "warning": warning,
+            "notice": notice,
         }
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         if cacheable:
@@ -280,13 +354,21 @@ def _build_payload_bytes(
     return raw, False
 
 
-async def fetch_yahoo(symbol: str, interval: str) -> list[dict[str, Any]]:
+async def fetch_yahoo(
+    symbol: str, interval: str, *, period1: int | None = None
+) -> tuple[list[dict[str, Any]], bool]:
+    global _yahoo_blocked_until
     assert _client is not None
     now = int(time.time())
+    if now < _yahoo_blocked_until:
+        rem_min = max(1, int((_yahoo_blocked_until - now + 59) // 60))
+        raise YahooRateLimitError(f"上游限流冷却中，约 {rem_min} 分钟后恢复")
+
     # 25 years leaves a buffer before the 20Y view so MA200 has warm-up bars,
     # including on the weekly timeframe.
+    start_ts = period1 if period1 is not None else (now - int(25 * 365.25 * 86400))
     params = {
-        "period1": now - int(25 * 365.25 * 86400),
+        "period1": start_ts,
         "period2": now,
         "interval": interval,
         "includeAdjustedClose": "true",
@@ -298,12 +380,23 @@ async def fetch_yahoo(symbol: str, interval: str) -> list[dict[str, Any]]:
             resp = await _client.get(
                 f"{host}/v8/finance/chart/{symbol}", params=params, timeout=25
             )
+            if resp.status_code == 429:
+                _yahoo_blocked_until = time.time() + YAHOO_429_COOLDOWN
+                log.warning(
+                    "Yahoo returned 429 for %s via %s; entering %ds cooldown",
+                    symbol,
+                    host,
+                    YAHOO_429_COOLDOWN,
+                )
+                raise YahooRateLimitError("上游触发限流 (429)，已自动进入 30 分钟保护冷却")
             resp.raise_for_status()
             payload = resp.json()
             result = payload.get("chart", {}).get("result")
             if not result:
                 raise ValueError(f"Yahoo returned no result for {symbol}")
             node = result[0]
+            events = node.get("events") or {}
+            has_corp_events = bool(events.get("splits") or events.get("dividends"))
             timestamps = node.get("timestamp") or []
             quote = (node.get("indicators", {}).get("quote") or [{}])[0]
             adjclose = ((node.get("indicators", {}).get("adjclose") or [{}])[0]).get(
@@ -330,7 +423,9 @@ async def fetch_yahoo(symbol: str, interval: str) -> list[dict[str, Any]]:
                 )
             if not bars:
                 raise ValueError(f"Yahoo returned no bars for {symbol}")
-            return bars
+            return bars, has_corp_events
+        except YahooRateLimitError:
+            raise
         except Exception as exc:  # noqa: BLE001 - fall through to next host
             last_error = exc
             log.warning("Yahoo fetch failed for %s via %s: %s", symbol, host, exc)
@@ -343,51 +438,130 @@ def _at(values: list[Any] | None, index: int) -> Any:
     return values[index]
 
 
+def _has_adj_shift(existing_bars: list[dict[str, Any]], new_bars: list[dict[str, Any]]) -> bool:
+    existing_map = {b["timestamp"]: b for b in existing_bars}
+    for nb in new_bars:
+        old = existing_map.get(nb["timestamp"])
+        if not old or not old.get("close") or not nb.get("close"):
+            continue
+        old_ratio = (old.get("adjclose") or old["close"]) / old["close"]
+        new_ratio = (nb.get("adjclose") or nb["close"]) / nb["close"]
+        if abs(old_ratio - new_ratio) > 1e-4:
+            return True
+    return False
+
+
 async def refresh(symbol: str, interval: str, *, force: bool = False) -> bool:
-    """Refresh data from Yahoo. Returns True if a network fetch was performed."""
+    """Refresh data from Yahoo using incremental upsert when safe. Returns True if fetched."""
     async with lock_for(symbol, interval):
         entry = await get_cached_entry(symbol, interval)
-        if not force and _is_fresh(entry):
+        if not force and entry is not None and entry.version == CACHE_VERSION and entry.bars:
             return False
-        bars = await fetch_yahoo(symbol, interval)
+
+        can_incremental = (
+            entry is not None
+            and len(entry.bars) >= 30
+            and entry.version == CACHE_VERSION
+        )
+        if can_incremental and entry is not None:
+            lookback = 14 * 86400 if interval == "1d" else 35 * 86400
+            period1 = max(0, int(entry.bars[-1]["timestamp"] // 1000) - lookback)
+            new_bars, has_events = await fetch_yahoo(symbol, interval, period1=period1)
+            if not has_events and not _has_adj_shift(entry.bars, new_bars):
+                by_ts = {b["timestamp"]: b for b in entry.bars}
+                for nb in new_bars:
+                    by_ts[nb["timestamp"]] = nb
+                merged = [by_ts[ts] for ts in sorted(by_ts)]
+                now = int(time.time())
+                await asyncio.to_thread(_upsert_bars_sync, symbol, interval, new_bars, now)
+                _set_mem_entry(symbol, interval, merged, now)
+                log.info(
+                    "updated %s %s incrementally: %d recent bars merged (total %d)",
+                    symbol,
+                    interval,
+                    len(new_bars),
+                    len(merged),
+                )
+                return True
+            log.info("split/dividend shift detected for %s %s; running full recalibration", symbol, interval)
+            await asyncio.sleep(random.uniform(YAHOO_MIN_DELAY, YAHOO_MAX_DELAY))
+
+        full_bars, _ = await fetch_yahoo(symbol, interval)
+        if entry is not None and len(entry.bars) >= 100 and len(full_bars) < len(entry.bars) * 0.5:
+            raise RuntimeError(
+                f"Yahoo returned truncated history ({len(full_bars)} < {len(entry.bars)}); keeping local DB"
+            )
         now = int(time.time())
-        await asyncio.to_thread(_store_bars_sync, symbol, interval, bars, now)
-        _set_mem_entry(symbol, interval, bars, now)
-        log.info("cached %s %s: %d bars", symbol, interval, len(bars))
+        await asyncio.to_thread(_store_bars_sync, symbol, interval, full_bars, now)
+        _set_mem_entry(symbol, interval, full_bars, now)
+        log.info("cached %s %s (full): %d bars", symbol, interval, len(full_bars))
         return True
 
 
-def schedule_background_refresh(symbol: str, interval: str) -> None:
-    key = (symbol, interval)
-    if key in _bg_refreshing:
-        return
-    _bg_refreshing.add(key)
-
-    async def _runner() -> None:
-        try:
-            await refresh(symbol, interval)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("background refresh %s %s failed: %s", symbol, interval, exc)
-        finally:
-            _bg_refreshing.discard(key)
-
-    task = asyncio.create_task(_runner())
-    _bg_tasks.add(task)
-    task.add_done_callback(_bg_tasks.discard)
+def _next_refresh_dt(now_dt: datetime) -> datetime:
+    candidates: list[datetime] = []
+    for day_offset in (0, 1):
+        day = now_dt + timedelta(days=day_offset)
+        for hour in REFRESH_HOURS:
+            dt = day.replace(hour=hour, minute=0, second=0, microsecond=0)
+            if dt > now_dt:
+                candidates.append(dt)
+    return min(candidates)
 
 
-async def prefetch_all() -> None:
+async def startup_fill_missing() -> None:
+    """Only fetch series that are absent or outdated in SQLite; 0 requests when warm."""
     for interval in INTERVALS:
         for symbol in SYMBOLS:
             try:
                 fetched = await refresh(symbol, interval)
                 if fetched:
-                    await asyncio.sleep(0.35)
+                    await asyncio.sleep(random.uniform(YAHOO_MIN_DELAY, YAHOO_MAX_DELAY))
             except asyncio.CancelledError:
                 raise
+            except YahooRateLimitError as exc:
+                log.warning("startup fill aborted due to Yahoo rate limit: %s", exc)
+                return
             except Exception as exc:  # noqa: BLE001
-                log.warning("prefetch %s %s failed: %s", symbol, interval, exc)
-                await asyncio.sleep(0.35)
+                log.warning("startup fill %s %s failed: %s", symbol, interval, exc)
+                await asyncio.sleep(random.uniform(YAHOO_MIN_DELAY, YAHOO_MAX_DELAY))
+
+
+async def scheduled_refresh_loop() -> None:
+    if not REFRESH_HOURS:
+        log.info("scheduled refresh disabled (REFRESH_HOURS empty)")
+        return
+    tz = _get_tz()
+    while True:
+        try:
+            now_dt = datetime.now(tz)
+            target_dt = _next_refresh_dt(now_dt)
+            wait_sec = max(1.0, (target_dt - now_dt).total_seconds())
+            log.info("next scheduled refresh at %s", target_dt.isoformat())
+            await asyncio.sleep(wait_sec)
+
+            log.info("starting scheduled refresh round (%d symbols)", len(SYMBOLS))
+            for interval in INTERVALS:
+                for symbol in SYMBOLS:
+                    try:
+                        await refresh(symbol, interval, force=True)
+                        await asyncio.sleep(random.uniform(YAHOO_MIN_DELAY, YAHOO_MAX_DELAY))
+                    except asyncio.CancelledError:
+                        raise
+                    except YahooRateLimitError as exc:
+                        log.warning("scheduled refresh paused due to Yahoo 429: %s", exc)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("scheduled refresh %s %s failed: %s", symbol, interval, exc)
+                        await asyncio.sleep(random.uniform(YAHOO_MIN_DELAY, YAHOO_MAX_DELAY))
+                if time.time() < _yahoo_blocked_until:
+                    break
+            log.info("scheduled refresh round finished")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.exception("scheduled refresh loop error: %s", exc)
+            await asyncio.sleep(60)
 
 
 @asynccontextmanager
@@ -406,13 +580,13 @@ async def lifespan(_: FastAPI):
         },
         follow_redirects=True,
     )
-    task = asyncio.create_task(prefetch_all())
+    fill_task = asyncio.create_task(startup_fill_missing())
+    sched_task = asyncio.create_task(scheduled_refresh_loop())
     try:
         yield
     finally:
-        task.cancel()
-        for bg in list(_bg_tasks):
-            bg.cancel()
+        fill_task.cancel()
+        sched_task.cancel()
         await _client.aclose()
 
 
@@ -444,15 +618,34 @@ async def bars(
 
     stale = False
     warning: str | None = None
+    notice: str | None = None
     entry = await get_cached_entry(symbol, interval)
 
     if force:
-        try:
-            await refresh(symbol, interval, force=True)
-            entry = await get_cached_entry(symbol, interval)
-        except Exception as exc:  # noqa: BLE001
-            stale = True
-            warning = f"数据刷新失败，使用本地缓存：{exc}"
+        now_f = time.time()
+        key = (symbol, interval)
+        while _global_force_hits and now_f - _global_force_hits[0] > FORCE_REFRESH_WINDOW:
+            _global_force_hits.popleft()
+
+        last_touch = max(_last_force_at.get(key, 0.0), float(entry.fetched_at if entry else 0))
+        if now_f < _yahoo_blocked_until and entry is not None:
+            rem_min = max(1, int((_yahoo_blocked_until - now_f + 59) // 60))
+            notice = f"上游限流冷却中（约 {rem_min} 分钟后恢复），当前展示本地缓存"
+        elif entry is not None and FORCE_REFRESH_COOLDOWN > 0 and (now_f - last_touch) < FORCE_REFRESH_COOLDOWN:
+            wait_sec = max(1, int(FORCE_REFRESH_COOLDOWN - (now_f - last_touch)))
+            notice = f"数据刚刚已更新，请 {wait_sec} 秒后再试（当前为本地缓存）"
+        elif entry is not None and len(_global_force_hits) >= FORCE_REFRESH_MAX_GLOBAL:
+            wait_sec = max(1, int(FORCE_REFRESH_WINDOW - (now_f - _global_force_hits[0])))
+            notice = f"手动刷新较频繁，请 {wait_sec} 秒后再试（已启用上游保护）"
+        else:
+            _last_force_at[key] = now_f
+            _global_force_hits.append(now_f)
+            try:
+                await refresh(symbol, interval, force=True)
+                entry = await get_cached_entry(symbol, interval)
+            except Exception as exc:  # noqa: BLE001
+                stale = True
+                warning = f"数据刷新失败，使用本地缓存：{exc}"
     elif entry is None:
         # Cold cache miss: must fetch synchronously once.
         try:
@@ -460,10 +653,6 @@ async def bars(
             entry = await get_cached_entry(symbol, interval)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=f"数据获取失败：{exc}") from exc
-    elif not _is_fresh(entry):
-        # Stale-While-Revalidate: return cached bars immediately and refresh in the background.
-        stale = True
-        schedule_background_refresh(symbol, interval)
 
     if entry is None or not entry.bars:
         raise HTTPException(status_code=502, detail=warning or "No data available")
@@ -472,7 +661,7 @@ async def bars(
     daily_entry = entry if interval == "1d" else await get_cached_entry(symbol, "1d")
     accept_gzip = "gzip" in request.headers.get("accept-encoding", "").lower()
     body, is_gzip = _build_payload_bytes(
-        symbol, interval, entry, daily_entry, stale, warning, accept_gzip
+        symbol, interval, entry, daily_entry, stale, warning, notice, accept_gzip
     )
     headers = {"Vary": "Accept-Encoding"}
     if is_gzip:

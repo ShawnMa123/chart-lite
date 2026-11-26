@@ -201,6 +201,7 @@
     $("staleNote").textContent = payload.stale ? "缓存数据" : "";
 
     if (payload.warning) showToast(payload.warning, true, 6000);
+    else if (payload.notice) showToast(payload.notice, false, 4500);
   }
 
   function serializableOverlays() {
@@ -494,7 +495,7 @@
         updateQuote(entry.payload);
         applyRange();
         restoreOverlays();
-        if (force && !entry.payload.warning) {
+        if (force && !entry.payload.warning && !entry.payload.notice) {
           showToast("已刷新最新数据", false, 2200);
         }
       };
