@@ -1,46 +1,29 @@
 (() => {
   "use strict";
 
-  const SYMBOLS = [
-    { symbol: "QQQ", label: "QQQ" },
-    { symbol: "QQQM", label: "QQQM" },
-    { symbol: "VOO", label: "VOO" },
-    { symbol: "SGOV", label: "SGOV" },
-    { symbol: "^GSPC", label: "S&P 500" },
-    { symbol: "^NDX", label: "NDX" },
-    { symbol: "^IXIC", label: "IXIC" },
-    { symbol: "^DJI", label: "DJI" },
-    { symbol: "^RUT", label: "RUT" },
-    { symbol: "^VIX", label: "VIX" },
-    { symbol: "^TNX", label: "TNX" },
-    { symbol: "DX-Y.NYB", label: "DXY" },
-    { symbol: "TLT", label: "TLT" },
-    { symbol: "GC=F", label: "GOLD" },
-    { symbol: "SI=F", label: "SILVER" },
-    { symbol: "BTC-USD", label: "BTC" },
-    { symbol: "ETH-USD", label: "ETH" },
-    { symbol: "ETC-USD", label: "ETC" },
-  ];
+  const PREFS_STORAGE_KEY = "chartlite:prefs:v1";
+  const PARAMS_STORAGE_KEY = "chartlite:indicatorParams:v1";
+
+  const DEFAULT_INDICATOR_PARAMS = {
+    ma: [50, 100, 150, 200],
+    ema: [20, 50, 200],
+    supertrend: [10, 3],
+    boll: [20, 2],
+    rsi: [14],
+  };
 
   const INDICATORS = {
-    ma: { name: "MA", calcParams: [50, 100, 150, 200], paneId: "candle_pane" },
-    supertrend: { name: "SUPERTREND", calcParams: [10, 3], paneId: "candle_pane" },
-    boll: { name: "BOLL", paneId: "candle_pane" },
+    ma: { name: "MA", calcParams: [...DEFAULT_INDICATOR_PARAMS.ma], paneId: "candle_pane" },
+    ema: { name: "EMA", calcParams: [...DEFAULT_INDICATOR_PARAMS.ema], paneId: "candle_pane" },
+    supertrend: { name: "SUPERTREND", calcParams: [...DEFAULT_INDICATOR_PARAMS.supertrend], paneId: "candle_pane" },
+    boll: { name: "BOLL", calcParams: [...DEFAULT_INDICATOR_PARAMS.boll], paneId: "candle_pane" },
     vol: { name: "VOL" },
     macd: { name: "MACD" },
-    rsi: { name: "RSI", calcParams: [14] },
+    rsi: { name: "RSI", calcParams: [...DEFAULT_INDICATOR_PARAMS.rsi] },
   };
 
-  const QUOTE_LABELS = {
-    "^VIX": "VIX",
-    "^TNX": "TNX",
-    "DX-Y.NYB": "DXY",
-    "GC=F": "GOLD",
-    "SI=F": "SILVER",
-    "BTC-USD": "BTC",
-    "ETH-USD": "ETH",
-    "ETC-USD": "ETC",
-  };
+  let symbolsList = [];
+  const symbolMap = new Map();
 
   const savedTheme = (() => {
     try {
@@ -65,7 +48,7 @@
     adjusted: true,
     logScale: savedLogScale,
     range: "1y",
-    indicators: { ma: true, supertrend: true, boll: false, vol: true, macd: false, rsi: false },
+    indicators: { ma: true, ema: false, supertrend: true, boll: false, vol: true, macd: false, rsi: false },
   };
 
   let chart = null;
@@ -109,10 +92,19 @@
     toastEl.classList.add("hidden");
   }
 
-  function fmtPrice(value) {
+  function getSymbolMeta(symbol = state.symbol) {
+    return symbolMap.get(symbol) || null;
+  }
+
+  function getPricePrecision(symbol = state.symbol) {
+    const meta = getSymbolMeta(symbol);
+    return typeof meta?.precision === "number" ? meta.precision : 2;
+  }
+
+  function fmtPrice(value, precision = getPricePrecision()) {
     return Number(value).toLocaleString("en-US", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
+      minimumFractionDigits: precision,
+      maximumFractionDigits: precision,
     });
   }
 
@@ -185,18 +177,22 @@
     const last = q ? { close: q.last, timestamp: q.timestamp } : bars[bars.length - 1];
     const change = q ? q.change : last.close - bars[bars.length - 2].close;
     const pct = q ? q.changePct : (bars[bars.length - 2].close ? (change / bars[bars.length - 2].close) * 100 : 0);
+    const precision = typeof payload.precision === "number" ? payload.precision : getPricePrecision(payload.symbol);
 
-    $("quoteSymbol").textContent = QUOTE_LABELS[payload.symbol] || payload.symbol;
+    $("quoteSymbol").textContent = payload.label || getSymbolMeta(payload.symbol)?.label || payload.symbol;
     $("quoteName").textContent = payload.name;
     $("quoteKind").textContent = payload.kind;
-    $("quotePrice").textContent = fmtPrice(last.close);
+    $("quotePrice").textContent = fmtPrice(last.close, precision);
 
     const changeEl = $("quoteChange");
-    changeEl.textContent = `${change >= 0 ? "+" : ""}${fmtPrice(change)} (${change >= 0 ? "+" : ""}${pct.toFixed(2)}%)`;
+    changeEl.textContent = `${change >= 0 ? "+" : ""}${fmtPrice(change, precision)} (${change >= 0 ? "+" : ""}${pct.toFixed(2)}%)`;
     changeEl.classList.toggle("up", change >= 0);
     changeEl.classList.toggle("down", change < 0);
 
-    $("quoteDate").textContent = `${fmtDate(last.timestamp)} 收盘`;
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    const barUtc = new Date(last.timestamp).toISOString().slice(0, 10);
+    const isLive = payload.kind === "Crypto" || payload.kind === "Futures" || barUtc === todayUtc;
+    $("quoteDate").textContent = isLive ? `更新至 ${fmtDate(last.timestamp)}` : `${fmtDate(last.timestamp)} 收盘`;
     $("staleNote").textContent = payload.stale ? "缓存数据" : "";
 
     if (payload.warning) showToast(payload.warning, true, 6000);
@@ -334,10 +330,11 @@
       resetRangeStats();
       return;
     }
+    const precision = getPricePrecision();
     $("rangeStatsLabel").textContent = `区间统计 · ${label}`;
-    $("rangeHigh").textContent = fmtPrice(high);
+    $("rangeHigh").textContent = fmtPrice(high, precision);
     $("rangeHighDate").textContent = highBar ? fmtDate(highBar.timestamp) : "";
-    $("rangeLow").textContent = fmtPrice(low);
+    $("rangeLow").textContent = fmtPrice(low, precision);
     $("rangeLowDate").textContent = lowBar ? fmtDate(lowBar.timestamp) : "";
   }
 
@@ -448,13 +445,160 @@
     },
   };
 
+  function savePrefs() {
+    try {
+      localStorage.setItem(
+        PREFS_STORAGE_KEY,
+        JSON.stringify({
+          symbol: state.symbol,
+          interval: state.interval,
+          range: state.range,
+          adjusted: state.adjusted,
+          indicators: state.indicators,
+        })
+      );
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function syncUrlHash() {
+    try {
+      const nextHash = `#${encodeURIComponent(state.symbol)}/${state.interval}/${state.range}`;
+      if (window.location.hash !== nextHash) {
+        history.replaceState(null, "", nextHash);
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function sanitizePeriodList(arr, maxCount, minVal, maxVal) {
+    if (!Array.isArray(arr)) return null;
+    const nums = [];
+    for (const item of arr) {
+      const n = Math.round(Number(item));
+      if (!Number.isFinite(n) || n < minVal || n > maxVal) continue;
+      if (!nums.includes(n)) nums.push(n);
+      if (nums.length >= maxCount) break;
+    }
+    return nums.length ? nums : null;
+  }
+
+  function loadIndicatorParams() {
+    try {
+      const raw = localStorage.getItem(PARAMS_STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== "object") return;
+      const ma = sanitizePeriodList(saved.ma, 6, 1, 500);
+      if (ma) INDICATORS.ma.calcParams = ma;
+      const ema = sanitizePeriodList(saved.ema, 6, 1, 500);
+      if (ema) INDICATORS.ema.calcParams = ema;
+      if (Array.isArray(saved.supertrend) && saved.supertrend.length === 2) {
+        const p = Math.round(Number(saved.supertrend[0]));
+        const f = Number(saved.supertrend[1]);
+        if (p >= 1 && p <= 200 && Number.isFinite(f) && f >= 0.5 && f <= 20) {
+          INDICATORS.supertrend.calcParams = [p, Math.round(f * 10) / 10];
+        }
+      }
+      if (Array.isArray(saved.boll) && saved.boll.length === 2) {
+        const p = Math.round(Number(saved.boll[0]));
+        const s = Number(saved.boll[1]);
+        if (p >= 2 && p <= 200 && Number.isFinite(s) && s >= 0.5 && s <= 10) {
+          INDICATORS.boll.calcParams = [p, Math.round(s * 10) / 10];
+        }
+      }
+      const rsi = sanitizePeriodList(saved.rsi, 3, 2, 200);
+      if (rsi) INDICATORS.rsi.calcParams = rsi;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function restorePrefsAndHash() {
+    loadIndicatorParams();
+    try {
+      const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw);
+        if (saved && typeof saved === "object") {
+          if (saved.symbol && symbolMap.has(saved.symbol)) state.symbol = saved.symbol;
+          if (saved.interval === "1d" || saved.interval === "1wk") state.interval = saved.interval;
+          if (saved.range && RANGE_BARS[saved.range]) state.range = saved.range;
+          if (typeof saved.adjusted === "boolean") state.adjusted = saved.adjusted;
+          if (saved.indicators && typeof saved.indicators === "object") {
+            for (const key of Object.keys(state.indicators)) {
+              if (typeof saved.indicators[key] === "boolean") {
+                state.indicators[key] = saved.indicators[key];
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {
+      /* ignore */
+    }
+
+    const hash = (window.location.hash || "").replace(/^#/, "");
+    if (hash) {
+      const parts = hash.split("/");
+      if (parts[0]) {
+        try {
+          const sym = decodeURIComponent(parts[0]);
+          if (symbolMap.has(sym)) state.symbol = sym;
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      if (parts[1] === "1d" || parts[1] === "1wk") state.interval = parts[1];
+      if (parts[2] && RANGE_BARS[parts[2]]) state.range = parts[2];
+    }
+
+    $("adjustedToggle").checked = state.adjusted;
+    document.querySelectorAll("#periodGroup .seg").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.period === state.interval);
+    });
+    document.querySelectorAll("#rangeGroup .seg").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.range === state.range);
+    });
+    document.querySelectorAll("[data-indicator]").forEach((input) => {
+      const key = input.dataset.indicator;
+      if (key in state.indicators) input.checked = !!state.indicators[key];
+    });
+  }
+
+  async function loadSymbols() {
+    try {
+      const res = await fetch("/api/symbols", { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const list = await res.json();
+      if (!Array.isArray(list) || !list.length) throw new Error("Empty symbol list");
+      symbolsList = list;
+    } catch (err) {
+      console.warn("load symbols failed, using fallback", err);
+      symbolsList = [
+        { symbol: "QQQ", label: "QQQ", name: "Invesco QQQ Trust", kind: "ETF", group: "ETF", precision: 2 },
+      ];
+      showToast("标的列表加载失败，已使用兜底标的", true, 4000);
+    }
+    symbolMap.clear();
+    for (const item of symbolsList) {
+      symbolMap.set(item.symbol, item);
+    }
+    if (!symbolMap.has(state.symbol) && symbolsList.length) {
+      state.symbol = symbolsList[0].symbol;
+    }
+  }
+
   function buildSymbolTabs() {
     const nav = $("symbolTabs");
-    for (const item of SYMBOLS) {
+    nav.textContent = "";
+    for (const item of symbolsList) {
       const btn = document.createElement("button");
-      btn.textContent = item.label;
+      btn.textContent = item.label || item.symbol;
       btn.dataset.symbol = item.symbol;
-      btn.title = item.symbol;
+      btn.title = `${item.symbol} · ${item.name || ""}`;
       btn.addEventListener("click", () => selectSymbol(item.symbol));
       nav.appendChild(btn);
     }
@@ -473,8 +617,10 @@
     clearToolUI();
     clearAllOverlays();
     state.symbol = symbol;
+    savePrefs();
+    syncUrlHash();
     updateSymbolTabs();
-    chart.setSymbol({ ticker: symbol, pricePrecision: 2, volumePrecision: 0 });
+    chart.setSymbol({ ticker: symbol, pricePrecision: getPricePrecision(symbol), volumePrecision: 0 });
   }
 
   function selectPeriod(interval, { isAuto = false } = {}) {
@@ -485,6 +631,8 @@
     clearToolUI();
     clearAllOverlays();
     state.interval = interval;
+    savePrefs();
+    syncUrlHash();
     document.querySelectorAll("#periodGroup .seg").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.period === interval);
     });
@@ -793,7 +941,7 @@
         const legends = [
           {
             title: { text: `${dirText} `, color },
-            value: { text: fmtPrice(item.st), color },
+            value: { text: fmtPrice(item.st, getPricePrecision()), color },
           },
         ];
         if (item.signal) {
@@ -970,8 +1118,12 @@
     applyTheme(state.theme, false);
     applyLogScale(state.logScale, false);
 
-    chart.setSymbol({ ticker: state.symbol, pricePrecision: 2, volumePrecision: 0 });
-    chart.setPeriod({ span: 1, type: "day" });
+    chart.setSymbol({
+      ticker: state.symbol,
+      pricePrecision: getPricePrecision(state.symbol),
+      volumePrecision: 0,
+    });
+    chart.setPeriod({ span: 1, type: state.interval === "1wk" ? "week" : "day" });
     chart.setDataLoader(dataLoader);
     applyIndicators();
 
@@ -999,6 +1151,62 @@
     }).observe(chartEl);
   }
 
+  function parseInputPeriods(raw, maxCount, minVal, maxVal) {
+    const tokens = String(raw || "")
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!tokens.length || tokens.length > maxCount) return null;
+    const result = [];
+    for (const tok of tokens) {
+      if (!/^\d+$/.test(tok)) return null;
+      const n = Number(tok);
+      if (n < minVal || n > maxVal) return null;
+      if (!result.includes(n)) result.push(n);
+    }
+    return result.length ? result : null;
+  }
+
+  function fillParamInputs(params) {
+    $("paramMa").value = params.ma.join(", ");
+    $("paramEma").value = params.ema.join(", ");
+    $("paramStPeriod").value = params.supertrend[0];
+    $("paramStFactor").value = params.supertrend[1];
+    $("paramBollPeriod").value = params.boll[0];
+    $("paramBollStd").value = params.boll[1];
+    $("paramRsi").value = params.rsi.join(", ");
+  }
+
+  function openParamModal() {
+    fillParamInputs({
+      ma: INDICATORS.ma.calcParams,
+      ema: INDICATORS.ema.calcParams,
+      supertrend: INDICATORS.supertrend.calcParams,
+      boll: INDICATORS.boll.calcParams,
+      rsi: INDICATORS.rsi.calcParams,
+    });
+    $("paramModal").classList.remove("hidden");
+  }
+
+  function closeParamModal() {
+    $("paramModal").classList.add("hidden");
+  }
+
+  function applyIndicatorParams(nextParams) {
+    for (const key of ["ma", "ema", "supertrend", "boll", "rsi"]) {
+      INDICATORS[key].calcParams = [...nextParams[key]];
+      const activeId = activeIndicatorIds.get(key);
+      if (chart && activeId) {
+        chart.overrideIndicator({ id: activeId, calcParams: [...nextParams[key]] });
+      }
+    }
+    try {
+      localStorage.setItem(PARAMS_STORAGE_KEY, JSON.stringify(nextParams));
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
   function bindUI() {
     $("adjustedToggle").addEventListener("change", (e) => {
       hideToast();
@@ -1006,6 +1214,7 @@
       clearToolUI();
       clearAllOverlays();
       state.adjusted = e.target.checked;
+      savePrefs();
       chart.resetData();
     });
 
@@ -1026,6 +1235,54 @@
       showToast("已清除本图划线");
     });
 
+    $("indicatorSettingsBtn").addEventListener("click", openParamModal);
+    $("paramCloseBtn").addEventListener("click", closeParamModal);
+    $("paramCancelBtn").addEventListener("click", closeParamModal);
+    $("paramModal").addEventListener("click", (e) => {
+      if (e.target === $("paramModal")) closeParamModal();
+    });
+    $("paramResetBtn").addEventListener("click", () => {
+      const defaults = {
+        ma: [...DEFAULT_INDICATOR_PARAMS.ma],
+        ema: [...DEFAULT_INDICATOR_PARAMS.ema],
+        supertrend: [...DEFAULT_INDICATOR_PARAMS.supertrend],
+        boll: [...DEFAULT_INDICATOR_PARAMS.boll],
+        rsi: [...DEFAULT_INDICATOR_PARAMS.rsi],
+      };
+      fillParamInputs(defaults);
+      applyIndicatorParams(defaults);
+      closeParamModal();
+      showToast("已恢复默认指标参数", false, 2200);
+    });
+    $("paramApplyBtn").addEventListener("click", () => {
+      const ma = parseInputPeriods($("paramMa").value, 6, 1, 500);
+      if (!ma) return showToast("MA 周期格式有误（1–500 整数，最多 6 个）", true);
+      const ema = parseInputPeriods($("paramEma").value, 6, 1, 500);
+      if (!ema) return showToast("EMA 周期格式有误（1–500 整数，最多 6 个）", true);
+      const stPeriod = Math.round(Number($("paramStPeriod").value));
+      const stFactor = Number($("paramStFactor").value);
+      if (!Number.isFinite(stPeriod) || stPeriod < 1 || stPeriod > 200 || !Number.isFinite(stFactor) || stFactor < 0.5 || stFactor > 20) {
+        return showToast("SuperTrend 参数超出范围（周期 1–200，倍数 0.5–20）", true);
+      }
+      const bollPeriod = Math.round(Number($("paramBollPeriod").value));
+      const bollStd = Number($("paramBollStd").value);
+      if (!Number.isFinite(bollPeriod) || bollPeriod < 2 || bollPeriod > 200 || !Number.isFinite(bollStd) || bollStd < 0.5 || bollStd > 10) {
+        return showToast("BOLL 参数超出范围（周期 2–200，标准差 0.5–10）", true);
+      }
+      const rsi = parseInputPeriods($("paramRsi").value, 3, 2, 200);
+      if (!rsi) return showToast("RSI 周期格式有误（2–200 整数，最多 3 个）", true);
+
+      applyIndicatorParams({
+        ma,
+        ema,
+        supertrend: [stPeriod, Math.round(stFactor * 10) / 10],
+        boll: [bollPeriod, Math.round(bollStd * 10) / 10],
+        rsi,
+      });
+      closeParamModal();
+      showToast("指标参数已更新", false, 2200);
+    });
+
     document.querySelectorAll("#periodGroup .seg").forEach((btn) => {
       btn.addEventListener("click", () => selectPeriod(btn.dataset.period));
     });
@@ -1033,6 +1290,8 @@
     document.querySelectorAll("#rangeGroup .seg").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.range = btn.dataset.range;
+        savePrefs();
+        syncUrlHash();
         hideToast();
         document.querySelectorAll("#rangeGroup .seg").forEach((b) => {
           b.classList.toggle("active", b.dataset.range === state.range);
@@ -1056,6 +1315,7 @@
       input.addEventListener("change", () => {
         const key = input.dataset.indicator;
         state.indicators[key] = input.checked;
+        savePrefs();
         setIndicatorEnabled(key, input.checked);
       });
     });
@@ -1077,14 +1337,27 @@
     });
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") clearToolUI();
+      if (e.key === "Escape") {
+        if (!$("paramModal").classList.contains("hidden")) {
+          closeParamModal();
+          return;
+        }
+        clearToolUI();
+      }
     });
 
     window.addEventListener("beforeunload", saveOverlaysNow);
   }
 
-  buildSymbolTabs();
-  updateSymbolTabs();
-  initChart();
-  bindUI();
+  async function bootstrap() {
+    await loadSymbols();
+    restorePrefsAndHash();
+    buildSymbolTabs();
+    updateSymbolTabs();
+    initChart();
+    bindUI();
+    syncUrlHash();
+  }
+
+  bootstrap();
 })();

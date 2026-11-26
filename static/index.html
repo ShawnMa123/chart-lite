@@ -73,11 +73,13 @@
         <div class="divider"></div>
         <div class="group" id="indicatorGroup" aria-label="指标">
           <label class="check"><input type="checkbox" data-indicator="ma" checked /> MA</label>
+          <label class="check" title="指数移动平均线 EMA"><input type="checkbox" data-indicator="ema" /> EMA</label>
           <label class="check" title="超级趋势 SuperTrend (ATR 10, 3.0)"><input type="checkbox" data-indicator="supertrend" checked /> SuperTrend</label>
           <label class="check"><input type="checkbox" data-indicator="boll" /> BOLL</label>
           <label class="check"><input type="checkbox" data-indicator="vol" checked /> VOL</label>
           <label class="check"><input type="checkbox" data-indicator="macd" /> MACD</label>
           <label class="check"><input type="checkbox" data-indicator="rsi" /> RSI</label>
+          <button id="indicatorSettingsBtn" class="seg icon-btn" type="button" title="调整指标参数">参数</button>
         </div>
         <div class="divider"></div>
         <div class="group" id="drawGroup" aria-label="划线">
@@ -94,6 +96,56 @@
 
       <div id="loading" class="loading hidden"><span class="spinner"></span> 加载中</div>
       <div id="toast" class="toast hidden"></div>
+
+      <div id="paramModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="paramModalTitle">
+        <div class="modal">
+          <div class="modal-header">
+            <span id="paramModalTitle" class="modal-title">指标参数设置</span>
+            <button id="paramCloseBtn" class="modal-close" type="button" aria-label="关闭">✕</button>
+          </div>
+          <div class="modal-body">
+            <label class="modal-field">
+              <span>MA 均线周期（逗号分隔，最多 6 个）</span>
+              <input id="paramMa" type="text" placeholder="50, 100, 150, 200" />
+            </label>
+            <label class="modal-field">
+              <span>EMA 指数均线周期（逗号分隔，最多 6 个）</span>
+              <input id="paramEma" type="text" placeholder="20, 50, 200" />
+            </label>
+            <div class="modal-row">
+              <label class="modal-field">
+                <span>SuperTrend ATR 周期</span>
+                <input id="paramStPeriod" type="number" min="1" max="200" step="1" />
+              </label>
+              <label class="modal-field">
+                <span>SuperTrend 倍数</span>
+                <input id="paramStFactor" type="number" min="0.5" max="20" step="0.1" />
+              </label>
+            </div>
+            <div class="modal-row">
+              <label class="modal-field">
+                <span>BOLL 周期</span>
+                <input id="paramBollPeriod" type="number" min="2" max="200" step="1" />
+              </label>
+              <label class="modal-field">
+                <span>BOLL 标准差</span>
+                <input id="paramBollStd" type="number" min="0.5" max="10" step="0.1" />
+              </label>
+            </div>
+            <label class="modal-field">
+              <span>RSI 周期（逗号分隔，1–3 个）</span>
+              <input id="paramRsi" type="text" placeholder="14" />
+            </label>
+          </div>
+          <div class="modal-footer">
+            <button id="paramResetBtn" class="ghost-btn" type="button">恢复默认</button>
+            <div class="modal-actions">
+              <button id="paramCancelBtn" class="ghost-btn" type="button">取消</button>
+              <button id="paramApplyBtn" class="primary-btn" type="button">应用</button>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <footer class="footer">
         <span>数据：Yahoo Finance 行情（日线 / 周线，非官方接口，仅供个人研究）</span>
