@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -28,25 +29,25 @@ DB_PATH = DATA_DIR / "chart.db"
 CACHE_TTL = int(os.environ.get("CACHE_TTL", "21600"))  # 6 hours
 CACHE_VERSION = 2  # bump when the fetched history window changes
 
-SYMBOLS: dict[str, dict[str, str]] = {
-    "QQQ": {"name": "Invesco QQQ Trust", "kind": "ETF"},
-    "QQQM": {"name": "Invesco Nasdaq 100 ETF", "kind": "ETF"},
-    "VOO": {"name": "Vanguard S&P 500 ETF", "kind": "ETF"},
-    "SGOV": {"name": "iShares 0-3 Month Treasury Bond ETF", "kind": "ETF"},
-    "^GSPC": {"name": "S&P 500", "kind": "Index"},
-    "^NDX": {"name": "Nasdaq-100", "kind": "Index"},
-    "^IXIC": {"name": "Nasdaq Composite", "kind": "Index"},
-    "^DJI": {"name": "Dow Jones Industrial Average", "kind": "Index"},
-    "^RUT": {"name": "Russell 2000", "kind": "Index"},
-    "^VIX": {"name": "CBOE Volatility Index", "kind": "Index"},
-    "^TNX": {"name": "US 10-Year Treasury Yield", "kind": "Index"},
-    "DX-Y.NYB": {"name": "US Dollar Index (ICE)", "kind": "Index"},
-    "TLT": {"name": "iShares 20+ Year Treasury Bond ETF", "kind": "ETF"},
-    "GC=F": {"name": "Gold Futures (COMEX)", "kind": "Futures"},
-    "SI=F": {"name": "Silver Futures (COMEX)", "kind": "Futures"},
-    "BTC-USD": {"name": "Bitcoin", "kind": "Crypto"},
-    "ETH-USD": {"name": "Ethereum", "kind": "Crypto"},
-    "ETC-USD": {"name": "Ethereum Classic", "kind": "Crypto"},
+SYMBOLS: dict[str, dict[str, Any]] = {
+    "QQQ": {"name": "Invesco QQQ Trust", "kind": "ETF", "label": "QQQ", "group": "ETF", "precision": 2},
+    "QQQM": {"name": "Invesco Nasdaq 100 ETF", "kind": "ETF", "label": "QQQM", "group": "ETF", "precision": 2},
+    "VOO": {"name": "Vanguard S&P 500 ETF", "kind": "ETF", "label": "VOO", "group": "ETF", "precision": 2},
+    "SGOV": {"name": "iShares 0-3 Month Treasury Bond ETF", "kind": "ETF", "label": "SGOV", "group": "ETF", "precision": 2},
+    "^GSPC": {"name": "S&P 500", "kind": "Index", "label": "S&P 500", "group": "指数", "precision": 2},
+    "^NDX": {"name": "Nasdaq-100", "kind": "Index", "label": "NDX", "group": "指数", "precision": 2},
+    "^IXIC": {"name": "Nasdaq Composite", "kind": "Index", "label": "IXIC", "group": "指数", "precision": 2},
+    "^DJI": {"name": "Dow Jones Industrial Average", "kind": "Index", "label": "DJI", "group": "指数", "precision": 2},
+    "^RUT": {"name": "Russell 2000", "kind": "Index", "label": "RUT", "group": "指数", "precision": 2},
+    "^VIX": {"name": "CBOE Volatility Index", "kind": "Index", "label": "VIX", "group": "宏观", "precision": 2},
+    "^TNX": {"name": "US 10-Year Treasury Yield", "kind": "Index", "label": "TNX", "group": "宏观", "precision": 3},
+    "DX-Y.NYB": {"name": "US Dollar Index (ICE)", "kind": "Index", "label": "DXY", "group": "宏观", "precision": 3},
+    "TLT": {"name": "iShares 20+ Year Treasury Bond ETF", "kind": "ETF", "label": "TLT", "group": "宏观", "precision": 2},
+    "GC=F": {"name": "Gold Futures (COMEX)", "kind": "Futures", "label": "GOLD", "group": "贵金属", "precision": 2},
+    "SI=F": {"name": "Silver Futures (COMEX)", "kind": "Futures", "label": "SILVER", "group": "贵金属", "precision": 3},
+    "BTC-USD": {"name": "Bitcoin", "kind": "Crypto", "label": "BTC", "group": "加密", "precision": 2},
+    "ETH-USD": {"name": "Ethereum", "kind": "Crypto", "label": "ETH", "group": "加密", "precision": 2},
+    "ETC-USD": {"name": "Ethereum Classic", "kind": "Crypto", "label": "ETC", "group": "加密", "precision": 3},
 }
 INTERVALS = ("1d", "1wk")
 INTERVAL_SET = set(INTERVALS)
@@ -258,6 +259,8 @@ def _build_payload_bytes(
             "symbol": symbol,
             "name": SYMBOLS[symbol]["name"],
             "kind": SYMBOLS[symbol]["kind"],
+            "label": SYMBOLS[symbol]["label"],
+            "precision": SYMBOLS[symbol]["precision"],
             "interval": interval,
             "bars": entry.bars,
             "quote": quote,
@@ -423,7 +426,7 @@ async def health() -> dict[str, str]:
 
 
 @app.get("/api/symbols")
-async def symbols() -> list[dict[str, str]]:
+async def symbols() -> list[dict[str, Any]]:
     return [{"symbol": k, **v} for k, v in SYMBOLS.items()]
 
 
@@ -477,9 +480,38 @@ async def bars(
     return Response(content=body, media_type="application/json", headers=headers)
 
 
+_index_html_cache: tuple[tuple[int, int, int], str] | None = None
+
+
+def _file_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+
+
+def _get_index_html() -> str:
+    global _index_html_cache
+    index_path = STATIC_DIR / "index.html"
+    css_path = STATIC_DIR / "style.css"
+    js_path = STATIC_DIR / "app.js"
+    mtimes = (
+        index_path.stat().st_mtime_ns,
+        css_path.stat().st_mtime_ns,
+        js_path.stat().st_mtime_ns,
+    )
+    if _index_html_cache is not None and _index_html_cache[0] == mtimes:
+        return _index_html_cache[1]
+
+    html = index_path.read_text(encoding="utf-8")
+    css_ver = _file_hash(css_path)
+    js_ver = _file_hash(js_path)
+    html = html.replace('href="/static/style.css"', f'href="/static/style.css?v={css_ver}"')
+    html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={js_ver}"')
+    _index_html_cache = (mtimes, html)
+    return html
+
+
 @app.get("/")
-async def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
+async def index() -> HTMLResponse:
+    return HTMLResponse(_get_index_html(), headers={"Cache-Control": "no-store"})
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
