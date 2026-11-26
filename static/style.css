@@ -308,11 +308,14 @@ input {
   font-variant-numeric: tabular-nums;
 }
 
-.stat.high b {
+.stat.high b,
+.stat.return b.up {
   color: var(--up);
 }
 
-.stat.low b {
+.stat.low b,
+.stat.return b.down,
+.stat.drawdown b {
   color: var(--down);
 }
 

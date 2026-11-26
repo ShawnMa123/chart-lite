@@ -60,6 +60,11 @@
   let suspendSave = false;
   let forceNextFetch = false;
   let autoWeekly = false;
+  let activeDrawTool = null;
+  let activeDrawOverlayId = null;
+  let suppressVisibleRangeStats = false;
+  let suppressVisibleRangeTimer = null;
+  let visibleStatsTimer = null;
   const activeIndicatorIds = new Map();
   const barsCache = new Map(); // `${symbol}:${interval}` -> { payload, adjBars, rawBars, cachedAt }
   const CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -236,6 +241,36 @@
     document.querySelectorAll("[data-draw]").forEach((b) => b.classList.remove("active"));
   }
 
+  function cancelActiveDraw() {
+    clearToolUI();
+    if (!chart) {
+      activeDrawTool = null;
+      activeDrawOverlayId = null;
+      return;
+    }
+    const prevSuspend = suspendSave;
+    suspendSave = true;
+    try {
+      const overlays = chart.getOverlays() || [];
+      for (const o of overlays) {
+        const drawing = typeof o.isDrawing === "function" ? o.isDrawing() : o.currentStep >= 0;
+        if (drawing || (activeDrawOverlayId && o.id === activeDrawOverlayId && o.currentStep >= 0)) {
+          chart.removeOverlay({ id: o.id });
+        }
+      }
+      if (activeDrawOverlayId) {
+        const stillExists = (chart.getOverlays() || []).find((o) => o.id === activeDrawOverlayId);
+        if (stillExists && stillExists.currentStep >= 0) {
+          chart.removeOverlay({ id: activeDrawOverlayId });
+        }
+      }
+    } finally {
+      suspendSave = prevSuspend;
+      activeDrawTool = null;
+      activeDrawOverlayId = null;
+    }
+  }
+
   function restoreOverlays() {
     if (!chart) return;
     clearTimeout(saveTimer);
@@ -304,6 +339,10 @@
     $("rangeLow").textContent = "—";
     $("rangeHighDate").textContent = "";
     $("rangeLowDate").textContent = "";
+    const retEl = $("rangeReturn");
+    retEl.textContent = "—";
+    retEl.classList.remove("up", "down");
+    $("rangeDrawdown").textContent = "—";
   }
 
   function updateRangeStats(label, bars, startIdx = 0, endIdx = bars ? bars.length : 0) {
@@ -315,6 +354,8 @@
     let low = Infinity;
     let highBar = null;
     let lowBar = null;
+    let peakHigh = -Infinity;
+    let maxDd = 0;
     for (let i = startIdx; i < endIdx; i++) {
       const bar = bars[i];
       if (bar.high > high) {
@@ -325,17 +366,49 @@
         low = bar.low;
         lowBar = bar;
       }
+      if (bar.high > peakHigh) peakHigh = bar.high;
+      if (peakHigh > 0) {
+        const dd = ((bar.low - peakHigh) / peakHigh) * 100;
+        if (dd < maxDd) maxDd = dd;
+      }
     }
     if (!Number.isFinite(high) || !Number.isFinite(low)) {
       resetRangeStats();
       return;
     }
+    const firstBar = bars[startIdx];
+    const lastBar = bars[endIdx - 1];
+    const basePrice = firstBar.close || firstBar.open;
+    const retPct = basePrice ? ((lastBar.close - basePrice) / basePrice) * 100 : 0;
+
     const precision = getPricePrecision();
     $("rangeStatsLabel").textContent = `区间统计 · ${label}`;
     $("rangeHigh").textContent = fmtPrice(high, precision);
     $("rangeHighDate").textContent = highBar ? fmtDate(highBar.timestamp) : "";
     $("rangeLow").textContent = fmtPrice(low, precision);
     $("rangeLowDate").textContent = lowBar ? fmtDate(lowBar.timestamp) : "";
+
+    const retEl = $("rangeReturn");
+    retEl.textContent = `${retPct >= 0 ? "+" : ""}${retPct.toFixed(2)}%`;
+    retEl.classList.toggle("up", retPct >= 0);
+    retEl.classList.toggle("down", retPct < 0);
+    $("rangeDrawdown").textContent = `${maxDd.toFixed(2)}%`;
+  }
+
+  function handleVisibleRangeChange(vr) {
+    if (suppressVisibleRangeStats || !chart || !vr) return;
+    clearTimeout(visibleStatsTimer);
+    visibleStatsTimer = setTimeout(() => {
+      if (suppressVisibleRangeStats || !chart) return;
+      const data = chart.getDataList();
+      const n = data.length;
+      if (!n) return;
+      const from = Math.max(0, Math.floor(vr.realFrom ?? vr.from ?? 0));
+      const to = Math.min(n, Math.ceil(vr.realTo ?? vr.to ?? 0));
+      if (from >= to) return;
+      const label = `可视区间 (${fmtDate(data[from].timestamp)} – ${fmtDate(data[to - 1].timestamp)})`;
+      updateRangeStats(label, data, from, to);
+    }, 60);
   }
 
   function applyRange(notify = false) {
@@ -349,11 +422,20 @@
     const width = (chart.getSize() || {}).width || chartEl.clientWidth || 1000;
     const barSpace = Math.max(0.2, Math.min(50, (width - 70) / Math.max(count, 1)));
 
-    const vr = chart.getVisibleRange();
-    const atRightEdge = vr && vr.to >= n;
-    chart.setBarSpace(barSpace);
-    if (!atRightEdge) {
-      chart.scrollToRealTime(0);
+    suppressVisibleRangeStats = true;
+    clearTimeout(visibleStatsTimer);
+    clearTimeout(suppressVisibleRangeTimer);
+    try {
+      const vr = chart.getVisibleRange();
+      const atRightEdge = vr && vr.to >= n;
+      chart.setBarSpace(barSpace);
+      if (!atRightEdge) {
+        chart.scrollToRealTime(0);
+      }
+    } finally {
+      suppressVisibleRangeTimer = setTimeout(() => {
+        suppressVisibleRangeStats = false;
+      }, 80);
     }
 
     let label = RANGE_LABELS[state.range] || "";
@@ -614,7 +696,7 @@
     if (symbol === state.symbol) return;
     hideToast();
     saveOverlaysNow();
-    clearToolUI();
+    cancelActiveDraw();
     clearAllOverlays();
     state.symbol = symbol;
     savePrefs();
@@ -628,7 +710,7 @@
     if (!isAuto) autoWeekly = false;
     hideToast();
     saveOverlaysNow();
-    clearToolUI();
+    cancelActiveDraw();
     clearAllOverlays();
     state.interval = interval;
     savePrefs();
@@ -1126,6 +1208,7 @@
     chart.setPeriod({ span: 1, type: state.interval === "1wk" ? "week" : "day" });
     chart.setDataLoader(dataLoader);
     applyIndicators();
+    chart.subscribeAction("onVisibleRangeChange", handleVisibleRangeChange);
 
     let lastWidth = chartEl.clientWidth;
     let lastHeight = chartEl.clientHeight;
@@ -1211,7 +1294,7 @@
     $("adjustedToggle").addEventListener("change", (e) => {
       hideToast();
       saveOverlaysNow();
-      clearToolUI();
+      cancelActiveDraw();
       clearAllOverlays();
       state.adjusted = e.target.checked;
       savePrefs();
@@ -1229,9 +1312,9 @@
       });
     }
     $("clearDraw").addEventListener("click", () => {
+      cancelActiveDraw();
       clearAllOverlays();
       localStorage.removeItem(overlayKey());
-      clearToolUI();
       showToast("已清除本图划线");
     });
 
@@ -1323,11 +1406,18 @@
     document.querySelectorAll("[data-draw]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const name = btn.dataset.draw;
-        document.querySelectorAll("[data-draw]").forEach((b) => b.classList.remove("active"));
+        if (activeDrawTool === name) {
+          cancelActiveDraw();
+          return;
+        }
+        cancelActiveDraw();
+        activeDrawTool = name;
         btn.classList.add("active");
-        chart.createOverlay({
+        activeDrawOverlayId = chart.createOverlay({
           name,
           onDrawEnd: () => {
+            activeDrawTool = null;
+            activeDrawOverlayId = null;
             scheduleSave();
             clearToolUI();
           },
@@ -1342,7 +1432,7 @@
           closeParamModal();
           return;
         }
-        clearToolUI();
+        cancelActiveDraw();
       }
     });
 
