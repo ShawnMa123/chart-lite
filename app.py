@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import hmac
 import json
 import logging
 import os
 import random
+import secrets
 import sqlite3
 import time
 from collections import deque
@@ -20,8 +22,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("chart-lite")
@@ -57,6 +60,15 @@ YAHOO_MIN_DELAY = float(os.environ.get("YAHOO_MIN_DELAY", "1.5"))
 YAHOO_MAX_DELAY = float(os.environ.get("YAHOO_MAX_DELAY", "2.5"))
 YAHOO_429_COOLDOWN = int(os.environ.get("YAHOO_429_COOLDOWN", "1800"))
 API_RATE_LIMIT_PER_MIN = int(os.environ.get("API_RATE_LIMIT_PER_MIN", "120"))
+
+AUTH_PASSWORD = os.environ.get("AUTH_PASSWORD", "")
+AUTH_SECRET = os.environ.get("AUTH_SECRET", "")
+AUTH_COOKIE_DAYS = max(1, int(os.environ.get("AUTH_COOKIE_DAYS", "90")))
+ENABLE_DOCS = os.environ.get("ENABLE_DOCS", "").lower() in ("1", "true", "yes")
+AUTH_COOKIE_NAME = "chartlite_session"
+LOGIN_MAX_FAILURES = 8
+LOGIN_FAILURE_WINDOW = 300
+LOGIN_LOCK_SECONDS = 900
 
 SYMBOLS: dict[str, dict[str, Any]] = {
     "QQQ": {"name": "Invesco QQQ Trust", "kind": "ETF", "label": "QQQ", "group": "ETF", "precision": 2},
@@ -101,8 +113,85 @@ _locks: dict[tuple[str, str], asyncio.Lock] = {}
 _mem_cache: dict[tuple[str, str], CacheEntry] = {}
 _last_force_at: dict[tuple[str, str], float] = {}
 _global_force_hits: deque[float] = deque()
+_api_ip_hits: dict[str, deque[float]] = {}
+_login_failures: dict[str, deque[float]] = {}
+_login_locked_until: dict[str, float] = {}
 _yahoo_blocked_until: float = 0.0
 _client: httpx.AsyncClient | None = None
+
+
+def _signing_key() -> bytes:
+    seed = f"chart-lite-session-v1:{AUTH_SECRET or AUTH_PASSWORD}"
+    return hashlib.sha256(seed.encode("utf-8")).digest()
+
+
+def _issue_session_token() -> str:
+    exp = int(time.time()) + AUTH_COOKIE_DAYS * 86400
+    nonce = secrets.token_hex(8)
+    body = f"{exp}.{nonce}"
+    sig = hmac.new(_signing_key(), body.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def _verify_session_token(token: str | None) -> bool:
+    if not token or not AUTH_PASSWORD:
+        return False
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    exp_str, nonce, sig = parts
+    if not exp_str.isdigit() or not nonce:
+        return False
+    body = f"{exp_str}.{nonce}"
+    expected_sig = hmac.new(_signing_key(), body.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_sig, sig):
+        return False
+    return int(exp_str) > int(time.time())
+
+
+def _client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _is_https(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    if request.headers.get("x-forwarded-proto", "").lower() == "https":
+        return True
+    cf_visitor = request.headers.get("cf-visitor", "").lower()
+    return '"https"' in cf_visitor
+
+
+def _with_security_headers(resp: Response) -> Response:
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    return resp
+
+
+def _allow_api_request(ip: str) -> bool:
+    if API_RATE_LIMIT_PER_MIN <= 0:
+        return True
+    now = time.time()
+    if len(_api_ip_hits) > 1000:
+        stale_ips = [k for k, q in _api_ip_hits.items() if not q or now - q[-1] > 60]
+        for k in stale_ips:
+            _api_ip_hits.pop(k, None)
+    q = _api_ip_hits.setdefault(ip, deque())
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= API_RATE_LIMIT_PER_MIN:
+        return False
+    q.append(now)
+    return True
 
 
 def _get_tz() -> timezone | ZoneInfo:
@@ -590,8 +679,209 @@ async def lifespan(_: FastAPI):
         await _client.aclose()
 
 
-app = FastAPI(title="ChartLite", lifespan=lifespan)
+app = FastAPI(
+    title="ChartLite",
+    lifespan=lifespan,
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url="/redoc" if ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
+)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+
+@app.middleware("http")
+async def security_and_auth_middleware(request: Request, call_next):
+    path = request.url.path
+    if path == "/api/health":
+        return _with_security_headers(await call_next(request))
+
+    if path.startswith("/api/"):
+        ip = _client_ip(request)
+        if not _allow_api_request(ip):
+            return _with_security_headers(
+                JSONResponse({"detail": "请求过于频繁，请稍后再试"}, status_code=429)
+            )
+
+    if AUTH_PASSWORD:
+        public_paths = {"/login", "/api/login", "/api/logout", "/api/auth/status"}
+        if path not in public_paths:
+            token = request.cookies.get(AUTH_COOKIE_NAME)
+            if not _verify_session_token(token):
+                if path.startswith("/api/"):
+                    return _with_security_headers(
+                        JSONResponse({"detail": "未登录或会话已过期"}, status_code=401)
+                    )
+                return _with_security_headers(RedirectResponse("/login", status_code=302))
+
+    response = await call_next(request)
+    return _with_security_headers(response)
+
+
+class LoginPayload(BaseModel):
+    password: str = ""
+
+
+def _render_login_html() -> str:
+    return f"""<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script>
+      try {{
+        if (localStorage.getItem("chartlite:theme") === "dark") {{
+          document.documentElement.classList.add("theme-dark");
+        }}
+      }} catch (e) {{}}
+    </script>
+    <title>登录 · ChartLite</title>
+    <style>
+      :root {{
+        --bg: #f5f7fb; --panel: #ffffff; --border: #dde5f0; --text: #1f2937;
+        --muted: #64748b; --accent: #2962ff; --input-bg: #f8fafc; --err: #c0393f; --err-bg: #fdeeee;
+      }}
+      html.theme-dark {{
+        --bg: #0b0e14; --panel: #111722; --border: #1e293b; --text: #d7e0ef;
+        --muted: #7d8ca3; --accent: #2962ff; --input-bg: #162033; --err: #ffb4b4; --err-bg: #2a171a;
+      }}
+      * {{ box-sizing: border-box; }}
+      body {{
+        margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+        background: var(--bg); color: var(--text); padding: 16px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      }}
+      .card {{
+        width: min(360px, 100%); background: var(--panel); border: 1px solid var(--border);
+        border-radius: 12px; padding: 24px 22px; box-shadow: 0 18px 42px rgba(0, 0, 0, 0.14);
+      }}
+      .brand {{ display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 700; margin-bottom: 6px; }}
+      .mark {{
+        width: 10px; height: 22px; border-radius: 2px;
+        background: linear-gradient(180deg, #4f8cff, #1e40af);
+      }}
+      .sub {{ color: var(--muted); font-size: 13px; margin: 0 0 18px; }}
+      label {{ display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }}
+      input {{
+        width: 100%; font-size: 16px; padding: 11px 12px; border-radius: 8px;
+        border: 1px solid var(--border); background: var(--input-bg); color: var(--text); outline: none;
+      }}
+      input:focus {{ border-color: var(--accent); }}
+      button {{
+        width: 100%; margin-top: 14px; padding: 11px; border: 0; border-radius: 8px;
+        background: var(--accent); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
+      }}
+      button:disabled {{ opacity: 0.65; cursor: wait; }}
+      .err {{
+        margin-top: 12px; padding: 8px 10px; border-radius: 6px; font-size: 13px;
+        color: var(--err); background: var(--err-bg); display: none;
+      }}
+      .err.show {{ display: block; }}
+      .hint {{ margin-top: 14px; font-size: 11.5px; color: var(--muted); text-align: center; }}
+    </style>
+  </head>
+  <body>
+    <form class="card" id="loginForm">
+      <div class="brand"><span class="mark"></span><span>ChartLite 家庭看盘</span></div>
+      <p class="sub">请输入访问密码以查看实时行情与自选图表</p>
+      <label for="pwd">访问密码</label>
+      <input id="pwd" type="password" autocomplete="current-password" placeholder="请输入密码" autofocus required />
+      <button id="submitBtn" type="submit">登录（本设备记住 {AUTH_COOKIE_DAYS} 天）</button>
+      <div id="errBox" class="err"></div>
+      <div class="hint">到期后重新输入同一个密码即可继续使用</div>
+    </form>
+    <script>
+      const form = document.getElementById("loginForm");
+      const pwdEl = document.getElementById("pwd");
+      const errEl = document.getElementById("errBox");
+      const btn = document.getElementById("submitBtn");
+      form.addEventListener("submit", async (e) => {{
+        e.preventDefault();
+        errEl.classList.remove("show");
+        btn.disabled = true;
+        try {{
+          const res = await fetch("/api/login", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ password: pwdEl.value }}),
+          }});
+          const data = await res.json().catch(() => ({{}}));
+          if (!res.ok) {{
+            errEl.textContent = data.detail || "登录失败";
+            errEl.classList.add("show");
+            pwdEl.focus();
+            pwdEl.select();
+            return;
+          }}
+          window.location.replace("/");
+        }} catch (_) {{
+          errEl.textContent = "网络异常，请稍后再试";
+          errEl.classList.add("show");
+        }} finally {{
+          btn.disabled = false;
+        }}
+      }});
+    </script>
+  </body>
+</html>"""
+
+
+@app.get("/api/auth/status")
+async def auth_status(request: Request) -> dict[str, Any]:
+    enabled = bool(AUTH_PASSWORD)
+    authenticated = (not enabled) or _verify_session_token(request.cookies.get(AUTH_COOKIE_NAME))
+    return {"enabled": enabled, "authenticated": authenticated, "cookieDays": AUTH_COOKIE_DAYS}
+
+
+@app.get("/login")
+async def login_page(request: Request) -> Response:
+    if not AUTH_PASSWORD or _verify_session_token(request.cookies.get(AUTH_COOKIE_NAME)):
+        return RedirectResponse("/", status_code=302)
+    return HTMLResponse(_render_login_html(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/login")
+async def login(request: Request, body: LoginPayload) -> JSONResponse:
+    if not AUTH_PASSWORD:
+        return JSONResponse({"ok": True})
+    ip = _client_ip(request)
+    now = time.time()
+    locked_until = _login_locked_until.get(ip, 0.0)
+    if now < locked_until:
+        mins = max(1, int((locked_until - now + 59) // 60))
+        return JSONResponse({"detail": f"密码错误次数过多，请 {mins} 分钟后再试"}, status_code=429)
+
+    if not hmac.compare_digest(body.password.encode("utf-8"), AUTH_PASSWORD.encode("utf-8")):
+        q = _login_failures.setdefault(ip, deque())
+        while q and now - q[0] > LOGIN_FAILURE_WINDOW:
+            q.popleft()
+        q.append(now)
+        if len(q) >= LOGIN_MAX_FAILURES:
+            _login_locked_until[ip] = now + LOGIN_LOCK_SECONDS
+            q.clear()
+            log.warning("login locked for IP %s after repeated failures", ip)
+            return JSONResponse({"detail": "密码错误次数过多，请 15 分钟后再试"}, status_code=429)
+        return JSONResponse({"detail": "密码错误"}, status_code=401)
+
+    _login_failures.pop(ip, None)
+    _login_locked_until.pop(ip, None)
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=_issue_session_token(),
+        max_age=AUTH_COOKIE_DAYS * 86400,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https(request),
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/logout")
+async def logout() -> JSONResponse:
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    return resp
 
 
 @app.get("/api/health")

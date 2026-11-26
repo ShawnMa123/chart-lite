@@ -146,6 +146,10 @@
   async function fetchBars(symbol, interval, force = false) {
     const url = `/api/bars?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}${force ? "&force=1" : ""}`;
     const res = await fetch(url, { cache: "no-store" });
+    if (res.status === 401) {
+      window.location.href = "/login";
+      throw new Error("未登录或会话已过期");
+    }
     let payload = null;
     try {
       payload = await res.json();
@@ -654,6 +658,10 @@
   async function loadSymbols() {
     try {
       const res = await fetch("/api/symbols", { cache: "no-store" });
+      if (res.status === 401) {
+        window.location.href = "/login";
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const list = await res.json();
       if (!Array.isArray(list) || !list.length) throw new Error("Empty symbol list");
@@ -1440,6 +1448,28 @@
     window.addEventListener("beforeunload", saveOverlaysNow);
   }
 
+  async function initAuthUI() {
+    const logoutBtn = $("logoutBtn");
+    if (!logoutBtn) return;
+    try {
+      const res = await fetch("/api/auth/status", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.enabled) {
+        logoutBtn.classList.remove("hidden");
+        logoutBtn.addEventListener("click", async () => {
+          try {
+            await fetch("/api/logout", { method: "POST" });
+          } finally {
+            window.location.href = "/login";
+          }
+        });
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
   async function bootstrap() {
     await loadSymbols();
     restorePrefsAndHash();
@@ -1447,6 +1477,7 @@
     updateSymbolTabs();
     initChart();
     bindUI();
+    initAuthUI();
     syncUrlHash();
   }
 
