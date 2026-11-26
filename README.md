@@ -1,10 +1,10 @@
-# ChartLite (MVP)
+# ChartLite
 
-A small self-hosted TradingView-style daily chart for:
+A self-hosted TradingView-style chart for personal tracking of US ETFs, indices, macro yields/FX, precious metals, and crypto:
 
 `QQQ` · `QQQM` · `VOO` · `SGOV` · `^GSPC` · `^NDX` · `^IXIC` · `^DJI` · `^RUT` · `^VIX` · `^TNX` · `DX-Y.NYB` · `TLT` · `GC=F` · `SI=F` · `BTC-USD` · `ETH-USD` · `ETC-USD`
 
-## Run
+## Local Run
 
 ```bash
 docker compose up -d --build
@@ -14,15 +14,22 @@ Open <http://localhost:8080>.
 
 ## Features
 
-- Daily / weekly candles, 6M / 1Y / 3Y / 5Y / 10Y / 15Y / 20Y range, adjusted close toggle, light/dark theme toggle
-- MA(50/100/150/200), BOLL, VOL, MACD, RSI
-- Range high/low stats with dates for the selected 6M–20Y window
-- Trend line, horizontal line, Fibonacci, brush
-- Drawings saved per symbol / timeframe / adjusted mode in the browser
-- Server-side SQLite cache; refreshes Yahoo data every 6 hours
+- Daily / weekly candles, `6M`–`20Y` presets (10Y+ auto-switches to weekly for smooth rendering), Log scale toggle, adjusted close toggle, light/dark themes
+- **Indicators**: `MA`, `EMA`, `SuperTrend` (trend ribbon + `BUY`/`SELL` flip badges), `BOLL`, `VOL`, `MACD`, `RSI`, plus an online **参数** modal to customize periods
+- **Live Range Stats**: Visible-window high/low with dates, return %, and max drawdown %
+- **Drawings**: Trend line, horizontal line, Fibonacci, brush (saved per symbol / timeframe / adjusted mode in browser)
+- **Conservative Scheduled Cache**: Stores history in `./data/chart.db` (SQLite WAL), performs incremental upserts twice daily at **HKT 06:00 & 18:00** (post-US close + Asia/EU session) with jittered delays, HTTP 429 circuit breaker, and manual refresh cooldown (`300s` per series)
+- **Optional Static Password Auth**: Set `AUTH_PASSWORD` to enable a mobile-friendly login page with a **90-day** `HttpOnly` signed session cookie, login brute-force lockout, and Cloudflare IP rate limiting (`CF-Connecting-IP`)
+
+## Remote Deployment with Cloudflare Tunnel
+
+Use [docker-compose.cf-tunnel.yml.example](docker-compose.cf-tunnel.yml.example) to run `chart-lite` alongside `cloudflared` with **zero public ports exposed**:
+
+1. In Cloudflare Zero Trust -> **Tunnels**, create a tunnel and point your Public Hostname (e.g. `chart.example.com`) to `http://chart-lite:8000`.
+2. Put `AUTH_PASSWORD=...` and `CF_TUNNEL_TOKEN=...` into `.env`.
+3. Copy `docker-compose.cf-tunnel.yml.example` to `docker-compose.yml` and run `docker compose up -d`.
 
 ## Notes
 
 - Data comes from Yahoo Finance's unofficial chart endpoint. Personal research only; it can rate-limit or change without notice.
-- No authentication. Bind to localhost / trusted network only.
 - Container stores its cache in `./data/chart.db`.

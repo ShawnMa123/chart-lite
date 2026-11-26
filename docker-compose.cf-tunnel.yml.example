@@ -1,0 +1,34 @@
+# Remote deployment with Cloudflare Tunnel (no public ports exposed on VPS).
+#
+# 1. Create a Tunnel in Cloudflare Zero Trust -> Networks -> Tunnels, and copy the Token.
+# 2. Add a Public Hostname in the Tunnel pointing to Service: HTTP -> chart-lite:8000
+# 3. Create a `.env` file next to this file:
+#      AUTH_PASSWORD=your-strong-password
+#      CF_TUNNEL_TOKEN=eyJhIjoi...
+# 4. Start:
+#      docker compose -f docker-compose.cf-tunnel.yml.example up -d
+
+services:
+  chart-lite:
+    image: shawn123456/chart-lite:latest
+    container_name: chart-lite
+    volumes:
+      - ./data:/data
+    environment:
+      DATA_DIR: /data
+      AUTH_PASSWORD: ${AUTH_PASSWORD:?Set AUTH_PASSWORD in .env}
+      AUTH_COOKIE_DAYS: "90"
+      REFRESH_TZ: Asia/Hong_Kong
+      REFRESH_HOURS: "6,18"
+      FORCE_REFRESH_COOLDOWN: "300"
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: chart-lite-tunnel
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:?Set CF_TUNNEL_TOKEN in .env}
+    depends_on:
+      - chart-lite
+    restart: unless-stopped
