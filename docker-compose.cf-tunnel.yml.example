@@ -21,6 +21,11 @@ services:
       REFRESH_TZ: Asia/Hong_Kong
       REFRESH_HOURS: "6,18"
       FORCE_REFRESH_COOLDOWN: "300"
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     restart: unless-stopped
 
   cloudflared:
@@ -31,4 +36,9 @@ services:
       TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:?Set CF_TUNNEL_TOKEN in .env}
     depends_on:
       - chart-lite
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     restart: unless-stopped

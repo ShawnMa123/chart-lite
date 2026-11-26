@@ -212,6 +212,7 @@ def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with db() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA journal_size_limit=4194304")  # 4 MB WAL cap
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS bars (
@@ -238,6 +239,11 @@ def init_db() -> None:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(meta)")}
         if "version" not in columns:
             conn.execute("ALTER TABLE meta ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
+
+
+def _checkpoint_db_sync() -> None:
+    with db() as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
 def lock_for(symbol: str, interval: str) -> asyncio.Lock:
@@ -600,20 +606,26 @@ def _next_refresh_dt(now_dt: datetime) -> datetime:
 
 async def startup_fill_missing() -> None:
     """Only fetch series that are absent or outdated in SQLite; 0 requests when warm."""
+    any_fetched = False
     for interval in INTERVALS:
         for symbol in SYMBOLS:
             try:
                 fetched = await refresh(symbol, interval)
                 if fetched:
+                    any_fetched = True
                     await asyncio.sleep(random.uniform(YAHOO_MIN_DELAY, YAHOO_MAX_DELAY))
             except asyncio.CancelledError:
                 raise
             except YahooRateLimitError as exc:
                 log.warning("startup fill aborted due to Yahoo rate limit: %s", exc)
-                return
+                break
             except Exception as exc:  # noqa: BLE001
                 log.warning("startup fill %s %s failed: %s", symbol, interval, exc)
                 await asyncio.sleep(random.uniform(YAHOO_MIN_DELAY, YAHOO_MAX_DELAY))
+        if time.time() < _yahoo_blocked_until:
+            break
+    if any_fetched:
+        await asyncio.to_thread(_checkpoint_db_sync)
 
 
 async def scheduled_refresh_loop() -> None:
@@ -645,6 +657,7 @@ async def scheduled_refresh_loop() -> None:
                         await asyncio.sleep(random.uniform(YAHOO_MIN_DELAY, YAHOO_MAX_DELAY))
                 if time.time() < _yahoo_blocked_until:
                     break
+            await asyncio.to_thread(_checkpoint_db_sync)
             log.info("scheduled refresh round finished")
         except asyncio.CancelledError:
             raise
